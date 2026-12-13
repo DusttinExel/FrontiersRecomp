@@ -22,11 +22,20 @@ _Static_assert(sizeof(pcache_header)==136,"pipeline cache envelope layout change
 static VkPhysicalDeviceIDProperties g_pcache_ids={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
 static char g_pcache_path[1024];
 static _Atomic uint64_t g_pcache_generation;
-static uint64_t g_pcache_saved;
+static _Atomic uint64_t g_pcache_saved;
 static size_t g_pcache_bytes;
 static uint8_t g_pcache_digest[32];
-static int g_pcache_digest_valid,g_pcache_migrate;
+static int g_pcache_digest_valid;
+static _Atomic int g_pcache_migrate;
 static pthread_mutex_t g_pcache_io=PTHREAD_MUTEX_INITIALIZER;
+// Pipeline creation may share the cache concurrently, but exporting its bytes
+// must exclude every cache user. Readers preserve parallel pipeline builds;
+// the save thread takes the writer lock only around vkGetPipelineCacheData.
+static pthread_rwlock_t g_pcache_access=PTHREAD_RWLOCK_INITIALIZER;
+void vk_pipeline_cache_pipeline_begin(void) { pthread_rwlock_rdlock(&g_pcache_access); }
+void vk_pipeline_cache_pipeline_end(void) { pthread_rwlock_unlock(&g_pcache_access); }
+static void pcache_snapshot_begin(void) { pthread_rwlock_wrlock(&g_pcache_access); }
+static void pcache_snapshot_end(void) { pthread_rwlock_unlock(&g_pcache_access); }
 // Saved also after a burst of new pipelines, besides gfx_vk_present.c's timer (every 1800 presents: 60-90 s at Ocarina of Time's 20-30 fps, where the first scene
 // builds most of its pipelines): once PCACHE_BURST more have been made since the last save began and the gap has passed since it, a save runs on a thread of
 // its own (vk_pipeline_cache_changed, which each pipeline built calls), so a force-kill soon after a scene's first load keeps them. The rule is droidplay-core c3c723280's.
@@ -95,7 +104,7 @@ static size_t pcache_load(void) {
     vkGetPhysicalDeviceProperties2(V.pd,&props);
     pcache_path();pcache_header identity=pcache_identity(),header;size_t bytes=0;void *data=NULL;
     int legacy=0;uint8_t digest[32];
-    g_pcache_digest_valid=0;g_pcache_migrate=0;
+    g_pcache_digest_valid=0;atomic_store_explicit(&g_pcache_migrate,0,memory_order_relaxed);
     FILE *file=g_pcache_path[0] && !getenv("DM_VK_NOPCACHE") ? fopen(g_pcache_path,"rb") : NULL;
     if (file) {
         struct stat st;uint8_t prefix[32];size_t payload=0;
@@ -137,7 +146,7 @@ static size_t pcache_load(void) {
         bytes=0;
     }
     if (bytes) {
-        memcpy(g_pcache_digest,digest,sizeof digest);g_pcache_bytes=bytes;g_pcache_digest_valid=1;g_pcache_migrate=legacy;
+        memcpy(g_pcache_digest,digest,sizeof digest);g_pcache_bytes=bytes;g_pcache_digest_valid=1;atomic_store_explicit(&g_pcache_migrate,legacy,memory_order_relaxed);
         atomic_store_explicit(&g_pcache_size,bytes,memory_order_relaxed);
     }
     if (bytes) VKLOG("vk: loaded %zu pipeline-cache bytes for this device, driver and shader chain",bytes);
@@ -146,25 +155,31 @@ static size_t pcache_load(void) {
 void vk_pipeline_cache_changed(void) { pcache_burst(atomic_fetch_add_explicit(&g_pcache_generation,1,memory_order_relaxed)+1); }
 int vk_pipeline_cache_dirty(void) {
     return V.pcache && g_pcache_path[0] &&
-        (atomic_load_explicit(&g_pcache_generation, memory_order_relaxed) != g_pcache_saved || g_pcache_migrate);
+        (atomic_load_explicit(&g_pcache_generation, memory_order_relaxed) !=
+             atomic_load_explicit(&g_pcache_saved, memory_order_relaxed) ||
+         atomic_load_explicit(&g_pcache_migrate, memory_order_relaxed));
 }
 void vk_pipeline_cache_save(void) {
     if (!V.pcache || !g_pcache_path[0]) return;
     pthread_mutex_lock(&g_pcache_io);
     uint64_t generation=atomic_load_explicit(&g_pcache_generation,memory_order_relaxed);
-    if (generation==g_pcache_saved && !g_pcache_migrate) { pthread_mutex_unlock(&g_pcache_io);return; }
+    if (generation==atomic_load_explicit(&g_pcache_saved,memory_order_relaxed) &&
+        !atomic_load_explicit(&g_pcache_migrate,memory_order_relaxed)) { pthread_mutex_unlock(&g_pcache_io);return; }
     { uint64_t k=atomic_load_explicit(&g_pcache_kick_gen,memory_order_relaxed);   // (any save, the timer's too, starts the burst count and the gap again)
       while (k<generation && !atomic_compare_exchange_weak(&g_pcache_kick_gen,&k,generation)) {}
       atomic_store_explicit(&g_pcache_kick_ns,pcache_now(),memory_order_relaxed); }
     size_t bytes=0;void *data=NULL;char temporary[1100]={0};FILE *file=NULL;
-    if (vkGetPipelineCacheData(V.dev,V.pcache,&bytes,NULL)!=VK_SUCCESS || bytes<32 || bytes>PCACHE_MAX_BYTES) goto done;
+    pcache_snapshot_begin();VkResult query=vkGetPipelineCacheData(V.dev,V.pcache,&bytes,NULL);pcache_snapshot_end();
+    if (query!=VK_SUCCESS || bytes<32 || bytes>PCACHE_MAX_BYTES) goto done;
     size_t capacity=bytes;data=malloc(bytes);if (!data) goto done;
-    // A concurrent pipeline build can grow the cache between calls. A partial
-    // snapshot is valid Vulkan data, but leave it dirty for the next save.
-    if (vkGetPipelineCacheData(V.dev,V.pcache,&bytes,data)!=VK_SUCCESS || bytes>capacity || !pcache_driver_header(data,bytes)) goto done;
+    // The cache can grow between the size query and this snapshot. The writer
+    // lock excludes pipeline creation during the API call; VK_INCOMPLETE leaves
+    // the cache dirty so the next save can retry with a larger buffer.
+    pcache_snapshot_begin();VkResult snapshot=vkGetPipelineCacheData(V.dev,V.pcache,&bytes,data);pcache_snapshot_end();
+    if (snapshot!=VK_SUCCESS || bytes>capacity || !pcache_driver_header(data,bytes)) goto done;
     pcache_header header=pcache_identity();header.bytes=bytes;CC_SHA256(data,(CC_LONG)bytes,header.digest);
-    if (!g_pcache_migrate && g_pcache_digest_valid && bytes==g_pcache_bytes &&
-        !memcmp(header.digest,g_pcache_digest,sizeof header.digest)) { g_pcache_saved=generation;goto done; }
+    if (!atomic_load_explicit(&g_pcache_migrate,memory_order_relaxed) && g_pcache_digest_valid && bytes==g_pcache_bytes &&
+        !memcmp(header.digest,g_pcache_digest,sizeof header.digest)) { atomic_store_explicit(&g_pcache_saved,generation,memory_order_relaxed);goto done; }
     // One process owns DM_ROOT; the I/O lock serializes saves. Reuse the same
     // staging name so an interrupted write cannot accumulate cache-sized files.
     int length=snprintf(temporary,sizeof temporary,"%s.tmp",g_pcache_path);
@@ -176,8 +191,8 @@ void vk_pipeline_cache_save(void) {
     if (fclose(file)) ok=0;
     file=NULL;
     if (ok && !rename(temporary,g_pcache_path)) {
-        temporary[0]=0;g_pcache_saved=generation;g_pcache_bytes=bytes;atomic_store_explicit(&g_pcache_size,bytes,memory_order_relaxed);
-        memcpy(g_pcache_digest,header.digest,sizeof header.digest);g_pcache_digest_valid=1;g_pcache_migrate=0;
+        temporary[0]=0;atomic_store_explicit(&g_pcache_saved,generation,memory_order_relaxed);g_pcache_bytes=bytes;atomic_store_explicit(&g_pcache_size,bytes,memory_order_relaxed);
+        memcpy(g_pcache_digest,header.digest,sizeof header.digest);g_pcache_digest_valid=1;atomic_store_explicit(&g_pcache_migrate,0,memory_order_relaxed);
     }
     else VKLOG("vk: pipeline-cache write was not published: %s",strerror(errno));
 done:

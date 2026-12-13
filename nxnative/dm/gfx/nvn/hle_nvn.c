@@ -1598,7 +1598,10 @@ static void dump_frame(void) {
         if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
         if (g_frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
     }
-    if (g_tsv) fflush(g_tsv);
+    // Keep diagnostic sampling from forcing a file write on every game frame.
+    // Flush once per 60 frames (about 0.5–2 seconds at 120–30 FPS) to avoid
+    // skewing slow-device timings with repeated file I/O on the presenting thread.
+    if (g_tsv && g_frame % 60u == 0) fflush(g_tsv);
     if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu: %u functions %llu calls |%s", g_frame ? "frame" : "init", g_frame, nfn, total, line);
     else if (g_frame % 300 == 0) LOG("[nvn] frame %llu: %u functions %llu calls", g_frame, nfn, total);
     g_frame++; cs_dump();

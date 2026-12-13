@@ -29,7 +29,7 @@
 #define VK_DEV_FNS(X) \
     X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkGetBufferMemoryRequirements) \
     X(vkGetImageMemoryRequirements) X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkMapMemory) X(vkFlushMappedMemoryRanges) X(vkInvalidateMappedMemoryRanges) \
-    X(vkCreateCommandPool) X(vkResetCommandPool) X(vkResetCommandBuffer) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkResetCommandBuffer) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
     X(vkCreateSemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkDestroyFence) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdResolveImage) \
@@ -53,6 +53,8 @@ typedef struct {
     VkPipelineCache pcache;
     int has_bc, has_astc, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list, has_store_none, has_load_none;
     int has_divisor;       // vertexAttributeInstanceRateDivisor (VK_EXT_vertex_attribute_divisor or the KHR one): streams stepping per N instances (build_pipeline)
+    int has_clip_distance, has_cull_distance; // core shader features copied from VkPhysicalDeviceFeatures; SPIR-V BuiltIns require these when used
+    int has_lsfg_features; // Vulkan 1.2 shaderFloat16 + scalarBlockLayout + storageImageExtendedFormats/WriteWithoutFormat (lsfg)
     float max_aniso;
     // subgroups (vk_init): VkPhysicalDeviceSubgroupProperties' size, stages, operations and quadOperationsInAllStages; VkPhysicalDeviceSubgroupSizeControlProperties'
     // range and maxComputeWorkgroupSubgroups; DM_VK_SUBGROUP_PIN's required size (sg_pin) and the stages it is given to (vk_sg_pin)
@@ -75,6 +77,7 @@ typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; i
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
 int vk_buf_pool_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, vkpool_t **pool_out);   // single-lookup pool + buffer + offset
+int vk_buf_copy_chunks(VkCommandBuffer cb, uint64_t addr, uint64_t len, VkBuffer other, VkDeviceSize other_off, int to_pool);   // copy a guest range across its independent chunk buffers
 // Pools that could not be made zero-copy keep a GPU copy refreshed before each submission (vk_pools_sync, called from mtl_sub_begin)
 void vk_pools_sync(VkCommandBuffer cb);
 
@@ -107,6 +110,8 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp; } vkfmt_t;
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
+enum { VK_BC_STRIP_ROWS = 32 };
+void vk_bc_decode_half(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *tmp, uint8_t *dst);
 void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst);
 typedef struct vkimg vkimg_t;
 struct vkimg {
@@ -201,9 +206,10 @@ typedef struct {
     uint8_t dyn[96]; int ndyn;          // bindings of uniform buffers bound with a dynamic offset (gfx_vk_exec.c stage_set), and their count
     int xfb; uint32_t xfb_stride[4];    // a vertex shader that captures transform feedback (its SPIR-V has the Xfb execution mode), and each buffer's stride
     uint32_t *spv, nspv;                // its SPIR-V as the module was made from it, for the variants below
-    struct { uint64_t um, im; uint32_t xo; int fd; VkShaderModule mod; uint32_t vi; } var[8]; int nvar;   // variants whose sampled bindings (bit = index in b) of an integer view read uint (um) / int (im) texels,
+    struct { uint64_t um, im; uint32_t xo; int fd; VkShaderModule mod; uint64_t vi; } var[8]; int nvar;   // variants whose sampled bindings (bit = index in b) of an integer view read uint (um) / int (im) texels,
                                                                                     // that declare the vec4 outputs xo (bit = location) the next stage reads, and (fd) that write gl_FragDepth = gl_FragCoord.z
     int depth_repl;                     // a fragment shader that writes gl_FragDepth (DepthReplacing / DepthGreater / DepthLess)
+    uint8_t direct_handles, readback_safe;  // immutable reflection facts, zero keeps conservative handling
     uint8_t fs_discard, vs_fsq;         // fs_discard: OpKill/Demote/Terminate in fragment shader; vs_fsq: attribute-less VertexIndex fullscreen triangle VS
     uint32_t in_locs, out_locs;         // the vec4 (or per-vertex vec4) inputs and outputs it declares, by location
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
@@ -215,7 +221,7 @@ typedef struct {
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader
 vkshader_t *vk_shader_quiet(uint64_t key, int stage);   // same, without logging missing-shader [RED] messages (prewarm)
 vkshader_t *vk_shader_gs_topo(vkshader_t *gs, VkPrimitiveTopology topo);   // the geometry shader translated for the draw's input primitive (shader_vk.py gs_variant_key); gs when there is none
-VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint32_t vi);   // the module, or its variant (integer views; extra outputs; fragment depth written)
+VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi);   // the module, or its variant (integer views; extra outputs; fragment depth written)
 int vk_shader_gs_split_ready(vkshader_t *s); // both modules exist before either pass may be recorded
 void vk_shaders_open(const char *path);
 VkBuffer vk_support_buffer(void);
@@ -240,5 +246,7 @@ enum { PT_DISPATCH = 0xd15 };   // vk_pass_ts: a dispatch timed as a pass (its f
 
 // Mark driver cache updates, including same-sized payload changes.
 void vk_pipeline_cache_changed(void);
+void vk_pipeline_cache_pipeline_begin(void);
+void vk_pipeline_cache_pipeline_end(void);
 
 #include "gfx_vk_quirks.h"   // the GPU driver quirk table (vk_quirk)

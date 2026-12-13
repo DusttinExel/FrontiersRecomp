@@ -70,6 +70,33 @@ int dm_nsp_extract(
     char *err_buf,
     size_t err_cap);
 
+// Extract PublicData (DLC) NCAs for Sonic X Shadow Generations (01005ea01c0fc000 + 0x1000 + index)
+// into <out_dir>/aoc/<index>/ so hle_fs.c / hle_misc.c report and mount them via DM_AOC_DIR.
+// Returns the number of DLCs installed (>= 1) on success, or -1 on error (UTF-8 message in err_buf).
+int dm_nsp_extract_dlc(
+    int nsp_fd,
+    const uint8_t *keys_buf,
+    size_t keys_len,
+    const char *out_dir,
+    dm_extract_progress_fn cb,
+    void *cb_ctx,
+    char *err_buf,
+    size_t err_cap);
+
+// Extract Update (Patch BKTR) RomFS delta for Program 0 / Program 1 over <out_dir>/RomFS and <out_dir>/program1/RomFS
+// while keeping v1.0.0 ExeFS mods intact. If base_fd < 0 and the update file does not also contain Base NCAs,
+// returns -2 ("BASE_REQUIRED"). Returns updated file count (>= 0) on success, -1 on error.
+int dm_nsp_extract_update(
+    int base_fd,
+    int update_fd,
+    const uint8_t *keys_buf,
+    size_t keys_len,
+    const char *out_dir,
+    dm_extract_progress_fn cb,
+    void *cb_ctx,
+    char *err_buf,
+    size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -300,24 +300,23 @@ vkshader_t *vk_shader_gs_topo(vkshader_t *gs, VkPrimitiveTopology topo) {
 // before RGBA8_UNORM ROP rounding, which rounds up to k + 1 in FP32 and for 122/256 values (including Shadow SSSS skin)
 // in FP16, while tiled deferred compute / post shaders decode via Trunc(gbuf0.a * 255.0). Replace +0.5f with +0.0f
 // and Trunc(x * 255.0) with RoundEven(x * 255.0) so all 256/256 material flags round-trip in both FP32 and FP16.
-static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage) {
-    if ((DM_GAME_PROGRAM_ID & ~0xfffull) != 0x01005EA01C0FC000ull) return;
+static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage, uint64_t key) {
+    // Both programs share the base title ID; Sonic uses a different renderer.
+    int dm_program_index(void);
+    if ((DM_GAME_PROGRAM_ID & ~0xfffull) != 0x01005EA01C0FC000ull || dm_program_index() != 0) return;
     if (stage != 1 && stage != 5) return;
+    // Only the two tiled deferred compute shaders decode material flags.
+    if (stage == 5 && key != 0x0ac18878bfffc3eaull && key != 0xb8615fe92535c6faull) return;
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_SXS_GBUF_UNORM8"); on = !(e && !strcmp(e, "0")); }
     if (!on || !w || nw < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return;
     uint32_t bound = w[3], fn = 0, glsl = 0, f32_ty = 0, zero_id = 0, out_mask = 0;
+    uint8_t constants = 0;
     uint8_t *tag = calloc(bound, 1);
-    uint8_t *out_loc = calloc(bound, 1);
-    uint32_t *add_pos = calloc(bound, sizeof(uint32_t));
-    uint8_t *add_op_idx = calloc(bound, 1);
-    if (!tag || !out_loc || !add_pos || !add_op_idx) {
-        free(tag); free(out_loc); free(add_pos); free(add_op_idx);
-        return;
-    }
+    if (!tag) return;
     for (uint32_t i = 5; i < nw;) {
         uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
-        if (!n || i + n > nw) { free(tag); free(out_loc); free(add_pos); free(add_op_idx); return; }
+        if (!n || i + n > nw) { free(tag); return; }
         if (op == 54) { fn = i; break; }
         if (op == 11 && n >= 5 && !memcmp(&w[i + 2], "GLSL.std.450", 12)) glsl = w[i + 1];
         else if (op == 22 && n == 3 && w[i + 2] == 32 && w[i + 1] < bound) f32_ty = w[i + 1];
@@ -327,16 +326,31 @@ static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage) {
             else if (bits == 0x3f000000u) tag[id] |= 1;
             else if (bits == 0x3b808081u) tag[id] |= 2;
             else if (bits == 0x437f0000u) tag[id] |= 4;
+            constants |= tag[id];
         } else if (op == 71 && n >= 4 && w[i + 1] < bound && w[i + 2] == 30 && w[i + 3] < 8u) {
-            out_loc[w[i + 1]] = (uint8_t)(w[i + 3] + 1u);
-        } else if (op == 59 && n >= 4 && w[i + 2] < bound && w[i + 3] == 3u && out_loc[w[i + 2]]) {
-            out_mask |= 1u << (out_loc[w[i + 2]] - 1u);
+            // Output variable IDs and constant IDs are disjoint. Reserve bit 7 for locations.
+            tag[w[i + 1]] = (uint8_t)(128u | (w[i + 3] << 3));
+        } else if (op == 59 && n >= 4 && w[i + 2] < bound && (tag[w[i + 2]] & 128u)) {
+            if (w[i + 3] == 3u) out_mask |= 1u << ((tag[w[i + 2]] >> 3) & 7u);
+            tag[w[i + 2]] = 0;
         }
         i += n;
     }
-    if (!fn) { free(tag); free(out_loc); free(add_pos); free(add_op_idx); return; }
-    int do_enc = (stage == 1 && zero_id && __builtin_popcount(out_mask) >= 3);
-    int do_dec = (glsl != 0);
+    if (!fn) { free(tag); return; }
+    int do_enc = ((constants & 3) == 3 && stage == 1 && zero_id && __builtin_popcount(out_mask) >= 3);
+    // Issues #14/#15 report the same Shadow MRT shader failing on Mali; #15 includes the exact compiler crash stack.
+    // The checked-in SPIR-V scan confirms the encode rewrite changes its module;
+    // leave that instruction untouched on the affected driver while retaining the correction elsewhere.
+    if (do_enc && key == 0x4f17add66262207aull && vk_quirk(VQ_MALI_SHADOW_MRT_GBUF_ENCODE)) {
+        do_enc = 0;
+        static int logged;
+        if (!logged++) VKLOG("Mali quirk: kept Shadow G-buffer encode shader %016llx original", (unsigned long long)key);
+    }
+    int do_dec = glsl && (constants & 4);
+    if (!do_enc && !do_dec) { free(tag); return; }
+    // Store the operand offset directly. Decode-only shaders need no offset table.
+    uint32_t *add_pos = do_enc ? calloc(bound, sizeof *add_pos) : NULL;
+    if (do_enc && !add_pos) { free(tag); return; }
     int n_enc = 0, n_dec = 0;
     for (uint32_t i = fn; i < nw;) {
         uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
@@ -346,16 +360,34 @@ static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage) {
                 tag[w[i + 2]] |= 8;
             } else if (op == 129 && n == 5 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound) {
                 uint32_t a = w[i + 3], b = w[i + 4];
-                if ((tag[a] & 8) && (tag[b] & 1)) { add_pos[w[i + 2]] = i; add_op_idx[w[i + 2]] = 4; }
-                else if ((tag[b] & 8) && (tag[a] & 1)) { add_pos[w[i + 2]] = i; add_op_idx[w[i + 2]] = 3; }
+                if ((tag[a] & 8) && (tag[b] & 1)) add_pos[w[i + 2]] = i + 4;
+                else if ((tag[b] & 8) && (tag[a] & 1)) add_pos[w[i + 2]] = i + 3;
             } else if (op == 133 && n == 5 && w[i + 3] < bound && w[i + 4] < bound) {
                 uint32_t a = w[i + 3], b = w[i + 4];
-                if (add_pos[a] && (tag[b] & 2)) { w[add_pos[a] + add_op_idx[a]] = zero_id; add_pos[a] = 0; n_enc++; }
-                if (add_pos[b] && (tag[a] & 2)) { w[add_pos[b] + add_op_idx[b]] = zero_id; add_pos[b] = 0; n_enc++; }
+                if (add_pos[a] && (tag[b] & 2)) { w[add_pos[a]] = zero_id; add_pos[a] = 0; n_enc++; }
+                if (add_pos[b] && (tag[a] & 2)) { w[add_pos[b]] = zero_id; add_pos[b] = 0; n_enc++; }
             }
         }
         if (do_dec) {
-            if (op == 133 && n == 5 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound && ((tag[w[i + 3]] & 4) || (tag[w[i + 4]] & 4))) {
+            // Fragment material flags are the alpha component of a direct image
+            // fetch. Gathered samples and ordinary colour packing also contain
+            // Trunc(x*255), but are not the G-buffer material decoder.
+            if (stage == 1) {
+                if ((op == 95 || op == 98) && n >= 5 && w[i + 2] < bound)
+                    tag[w[i + 2]] |= 32;
+                else if (op == 79 && n == 9 && w[i + 2] < bound && w[i + 3] < bound &&
+                         (tag[w[i + 3]] & 32) && w[i + 5] == 0 && w[i + 6] == 1 && w[i + 7] == 2 && w[i + 8] == 3)
+                    tag[w[i + 2]] |= 32;
+                else if (op == 62 && n >= 3 && w[i + 1] < bound && w[i + 2] < bound && (tag[w[i + 2]] & 32))
+                    tag[w[i + 1]] |= 32;
+                else if (op == 61 && n >= 4 && w[i + 2] < bound && w[i + 3] < bound && (tag[w[i + 3]] & 32))
+                    tag[w[i + 2]] |= 32;
+                else if (op == 81 && n == 5 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] == 3 && (tag[w[i + 3]] & 32))
+                    tag[w[i + 2]] |= 64;
+            }
+            if (op == 133 && n == 5 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound &&
+                (((tag[w[i + 3]] & 4) && (stage == 5 || (tag[w[i + 4]] & 64))) ||
+                 ((tag[w[i + 4]] & 4) && (stage == 5 || (tag[w[i + 3]] & 64))))) {
                 tag[w[i + 2]] |= 16;
             } else if (op == 12 && n == 6 && w[i + 3] == glsl && w[i + 4] == 3 && w[i + 5] < bound && (tag[w[i + 5]] & 16)) {
                 w[i + 4] = 2;   // Trunc -> RoundEven
@@ -364,9 +396,9 @@ static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage) {
         }
         i += n;
     }
-    free(tag); free(out_loc); free(add_pos); free(add_op_idx);
-    if (n_enc) { static int logged_enc; if (logged_enc++ < 4) VKLOG("Shadow G-buffer UNORM8: patched encode (+0.5 -> +0.0) x%d", n_enc); }
-    if (n_dec) { static int logged_dec; if (logged_dec++ < 4) VKLOG("Shadow G-buffer UNORM8: patched decode (Trunc -> RoundEven) x%d in stage %d", n_dec, stage); }
+    free(add_pos); free(tag);
+    if (n_enc) { static int logged_enc; if (logged_enc++ < 16) VKLOG("Shadow G-buffer UNORM8: shader %016llx stage %d patched encode (+0.5 -> +0.0) x%d", (unsigned long long)key, stage, n_enc); }
+    if (n_dec) { static int logged_dec; if (logged_dec++ < 16) VKLOG("Shadow G-buffer UNORM8: shader %016llx stage %d patched decode (Trunc -> RoundEven) x%d", (unsigned long long)key, stage, n_dec); }
 }
 // Sonic X Shadow Generations: tiled_deferred_rendering.ncs (0ac18878bfffc3ea, b8615fe92535c6fa) splits skin/foliage diffuse lighting
 // into a separate HDR buffer and schedules two 34-tap RGBA16F fullscreen blur passes (ssss_blur.ps, ~15 ms/frame on Adreno).
@@ -888,7 +920,7 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     VkResult vr = vkCreateShaderModule(V.dev, &ci, NULL, &s->mod);
     if (vr) { VKLOG("[RED] shader %016llx: vkCreateShaderModule %d", (unsigned long long)key, vr); free(w); free(s); nvn_hm_put(&g_shaders, &hk, (void *)1); pthread_mutex_unlock(&g_sh_mu); return NULL; }
     if (vk_sys_ram_mb() <= 4608ull) { free(w); s->spv = NULL; s->nspv = 0; }
-    else if (vk_sys_ram_mb() <= 6656ull && (vk_is_mali() || vk_is_adreno6xx())) { free(w); s->spv = NULL; s->nspv = 0; }
+    else if (vk_sys_ram_mb() <= 6656ull && (vk_is_mali() || vk_is_adreno6xx() || vk_is_adreno7xx())) { free(w); s->spv = NULL; s->nspv = 0; }
     else { s->spv = w; s->nspv = nw; }
     // descriptor set layout: one entry per binding
     // The game's constant buffers and the driver segment are dynamic uniform buffers: their offset is given when the set is bound, so a set matches any draw's
@@ -901,8 +933,17 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     uint32_t dynmax_sb = (dyn_on && dyn_sb_on && V.props.limits.minStorageBufferOffsetAlignment <= 256)
         ? V.props.limits.maxDescriptorSetStorageBuffersDynamic / 2 : 0;
     VkDescriptorSetLayoutBinding lb[96]; uint32_t nl = 0, ndyn_ub = 0, ndyn_sb = 0;
+    // Classify once, including shaders whose sets later hit the descriptor cache.
+    // Keep the conservative path if the layout loop cannot visit every binding.
+    s->direct_handles = s->readback_safe = s->nbind <= 96;
     for (int i = 0; i < s->nbind && nl < 96; i++) {
         const dmsv_bind *b = &s->b[i];
+        int k = b->kind, d = b->desc;
+        if (k == RK_TEX_UBO || k == RK_TBUF_UBO || k == RK_IMG_UBO || k == RK_SBUF_UBO || b->samp == RS_UBO)
+            s->direct_handles = 0;
+        if (k == RK_SBUF || k == RK_SBUF_UBO || k == RK_IMG || k == RK_IMG_UBO || k == RK_IMG_TBUF ||
+            (d != RD_UBO && d != RD_SAMPLED && d != RD_TBUF && d != RD_IMAGE && d != RD_SAMPLER))
+            s->readback_safe = 0;
         int dyn = 0;
         VkDescriptorType dtype = desc_type(b->desc);
         if (b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && ndyn_ub < dynmax_ub) {
@@ -918,11 +959,347 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     pthread_mutex_unlock(&g_sh_mu);
     return s;
 }
+// Devices without shaderClipDistance must not receive shader modules that write
+// the ClipDistance built-in. Shadow's translated vertex shaders carry it in the
+// gl_PerVertex output block even on paths where clipping is optional. Remove
+// that output member and its stores when the physical device does not advertise
+// the feature; all other vertex outputs and their member indices stay intact.
+static int spv_disable_clip_distance(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    if (!w || !nw_io || *nw_io < 5 || w[0] != 0x07230203u) return 0;
+    uint32_t nw = *nw_io, bound = w[3];
+    if (!bound || bound > (1u << 20)) return 0;
+    uint32_t clip_struct = 0, clip_member = UINT32_MAX;
+    uint32_t *pointee = calloc(bound, sizeof *pointee), *constant = calloc(bound, sizeof *constant);
+    uint8_t *ptr_storage = calloc(bound, 1), *constant_ok = calloc(bound, 1);
+    uint8_t *output_var = calloc(bound, 1), *drop_id = calloc(bound, 1);
+    if (!pointee || !constant || !ptr_storage || !constant_ok || !output_var || !drop_id) {
+        free(pointee); free(constant); free(ptr_storage); free(constant_ok); free(output_var); free(drop_id);
+        return 0;
+    }
+    int valid = 1, changed = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) { valid = 0; break; }
+        if (op == 72 && n >= 5 && w[i + 3] == 11 && w[i + 4] == 3) {
+            if (clip_struct && (clip_struct != w[i + 1] || clip_member != w[i + 2])) { valid = 0; break; }
+            clip_struct = w[i + 1]; clip_member = w[i + 2];
+        } else if (op == 32 && n >= 4 && w[i + 1] < bound) {
+            ptr_storage[w[i + 1]] = (uint8_t)(w[i + 2] < 255 ? w[i + 2] + 1 : 255);
+            pointee[w[i + 1]] = w[i + 3];
+        } else if (op == 43 && n == 4 && w[i + 2] < bound) {
+            constant[w[i + 2]] = w[i + 3]; constant_ok[w[i + 2]] = 1;
+        }
+        i += n;
+    }
+    if (!valid || !clip_struct) goto done;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 59 && n >= 4 && w[i + 2] < bound && w[i + 3] == 3 && w[i + 1] < bound &&
+            ptr_storage[w[i + 1]] == 4 && pointee[w[i + 1]] == clip_struct) output_var[w[i + 2]] = 1;
+        i += n;
+    }
+    for (uint32_t pass = 0; pass < bound; pass++) {
+        int added = 0;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+            if ((op == 65 || op == 66) && n >= 5 && w[i + 2] < bound && w[i + 3] < bound &&
+                ((drop_id[w[i + 3]]) || (output_var[w[i + 3]] && w[i + 4] < bound && constant_ok[w[i + 4]] && constant[w[i + 4]] == clip_member))) {
+                if (!drop_id[w[i + 2]]) { drop_id[w[i + 2]] = 1; added = changed = 1; }
+            }
+            i += n;
+        }
+        if (!added) break;
+    }
+    // ClipDistance is an output-only built-in in these shaders. Refuse an
+    // incomplete rewrite rather than leave dangling SPIR-V references.
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 61 && n >= 4 && w[i + 3] < bound && drop_id[w[i + 3]]) { valid = 0; break; }
+        if ((op == 63 || op == 64) && n >= 3 && w[i + 2] < bound && drop_id[w[i + 2]] &&
+            (w[i + 1] >= bound || !drop_id[w[i + 1]])) { valid = 0; break; }
+        i += n;
+    }
+    if (!valid) goto done;
+    {
+        uint32_t o = 5; int saw_clip_capability = 0;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+            int drop = 0;
+            if (op == 17 && n == 2 && w[i + 1] == 32) { drop = 1; saw_clip_capability = 1; }
+            else if (op == 72 && n >= 5 && w[i + 1] == clip_struct) {
+                if (w[i + 2] == clip_member && w[i + 3] == 11 && w[i + 4] == 3) drop = 1;
+                else if (w[i + 2] > clip_member) w[i + 2]--;
+            } else if (op == 6 && n >= 4 && w[i + 1] == clip_struct) {
+                if (w[i + 2] == clip_member) drop = 1;
+                else if (w[i + 2] > clip_member) w[i + 2]--;
+            } else if (op == 30 && n >= 3 && w[i + 1] == clip_struct) {
+                if (clip_member >= n - 2) { valid = 0; break; }
+                uint32_t before = 2 + clip_member, after = before + 1;
+                w[o] = w[i] - (1u << 16); w[o + 1] = w[i + 1];
+                if (before > 2) memmove(w + o + 2, w + i + 2, (before - 2) * sizeof *w);
+                memmove(w + o + before, w + i + after, (n - after) * sizeof *w);
+                o += n - 1; i += n; changed = 1; continue;
+            } else if ((op == 65 || op == 66) && n >= 3 && w[i + 2] < bound && drop_id[w[i + 2]]) drop = 1;
+            else if (op == 62 && n >= 2 && w[i + 1] < bound && drop_id[w[i + 1]]) drop = 1;
+            else if (op == 63 && n >= 3 && w[i + 1] < bound && drop_id[w[i + 1]]) drop = 1;
+            else if (op == 5 && n >= 3 && w[i + 1] < bound && drop_id[w[i + 1]]) drop = 1;
+            else if (op == 71 && n >= 3 && w[i + 1] < bound && drop_id[w[i + 1]]) drop = 1;
+            if (!drop) { memmove(w + o, w + i, n * sizeof *w); o += n; }
+            else changed = 1;
+            i += n;
+        }
+        if (!valid) goto done;
+        *nw_io = o;
+        if (changed) {
+            static int logged;
+            if (logged++ < 8) VKLOG("shader %016llx: device lacks shaderClipDistance; removed ClipDistance output", (unsigned long long)key);
+        }
+        (void)saw_clip_capability;
+    }
+done:
+    free(pointee); free(constant); free(ptr_storage); free(constant_ok); free(output_var); free(drop_id);
+    return valid && changed;
+}
+
+// Arm Mali proprietary drivers (Issues #7/#10/#13/#14/#15/#21) miscompile or SIGSEGV in cmpbe_v2_compile_multiple_shaders
+// when a shader indexes a Uniform vec4[N] with a dynamic vector-component OpAccessChain followed by scalar OpLoad.
+// Rewrite each such OpAccessChain + OpLoad into a vec4 OpLoad, four OpCompositeExtract, and static OpIEqual/OpLogicalOr/OpSelect.
+static uint32_t *spv_mali_ubo_dyn_comp(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    if (!vk_quirk(VQ_MALI_UBO_DYN_COMP)) return w;
+    if (!w || !nw_io || *nw_io < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t nw = *nw_io, bound = w[3], fn = 0;
+    uint32_t *ty_pos = calloc(bound, sizeof *ty_pos);
+    uint32_t *id_ty = calloc(bound, sizeof *id_ty);
+    uint32_t *const_val = calloc(bound, sizeof *const_val);
+    uint8_t *is_const = calloc(bound, 1);
+    uint8_t *is_ubovar = calloc(bound, 1);
+    uint8_t *ac_cand = calloc(bound, 1);
+    uint8_t *bad_ptr = calloc(bound, 1);
+    uint32_t *ac_comp = calloc(bound, sizeof *ac_comp);
+    uint32_t *ac_vec_ty = calloc(bound, sizeof *ac_vec_ty);
+    uint32_t *ac_ptr_vec_ty = calloc(bound, sizeof *ac_ptr_vec_ty);
+    if (!ty_pos || !id_ty || !const_val || !is_const || !is_ubovar || !ac_cand || !bad_ptr || !ac_comp || !ac_vec_ty || !ac_ptr_vec_ty) {
+        free(ty_pos); free(id_ty); free(const_val); free(is_const); free(is_ubovar);
+        free(ac_cand); free(bad_ptr); free(ac_comp); free(ac_vec_ty); free(ac_ptr_vec_ty);
+        return w;
+    }
+    uint32_t bool_ty = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) { fn = 0; break; }
+        if (op == 54) { fn = i; break; }
+        if (op == 20 && n == 2 && w[i + 1] < bound) { bool_ty = w[i + 1]; ty_pos[w[i + 1]] = i; }
+        else if ((op == 21 || op == 22 || op == 23 || op == 24 || op == 28 || op == 29 || op == 30 || op == 32) && n >= 2 && w[i + 1] < bound) {
+            ty_pos[w[i + 1]] = i;
+        } else if (op == 43 && n == 4 && w[i + 2] < bound) {
+            id_ty[w[i + 2]] = w[i + 1];
+            const_val[w[i + 2]] = w[i + 3];
+            is_const[w[i + 2]] = 1;
+        } else if (op == 59 && n >= 4 && w[i + 2] < bound && w[i + 1] < bound) {
+            id_ty[w[i + 2]] = w[i + 1];
+            if (w[i + 3] == 2u) is_ubovar[w[i + 2]] = 1;
+        }
+        i += n;
+    }
+    if (!fn) goto out;
+    uint32_t ncand = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) goto out;
+        if (n >= 3 && op != 59 && op != 62 && op != 71 && op != 72 && op != 73 && op != 245 && op != 246 && op != 247 &&
+            op != 248 && op != 249 && op != 250 && op != 251 && op != 252 && op != 253 && op != 254 && op != 56 && op != 55 &&
+            w[i + 1] < bound && w[i + 2] < bound && ty_pos[w[i + 1]]) {
+            id_ty[w[i + 2]] = w[i + 1];
+        }
+        if ((op == 65 || op == 66) && n >= 6 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] < bound && is_ubovar[w[i + 3]]) {
+            uint32_t res_pty = w[i + 1], res_id = w[i + 2], base = w[i + 3], comp = w[i + n - 1];
+            uint32_t rp = ty_pos[res_pty];
+            uint32_t bp = id_ty[base] < bound ? ty_pos[id_ty[base]] : 0;
+            uint32_t comp_ty = comp < bound ? id_ty[comp] : 0;
+            uint32_t cp = comp_ty < bound ? ty_pos[comp_ty] : 0;
+            if (rp && (w[rp] & 0xffffu) == 32 && w[rp + 2] == 2u &&
+                bp && (w[bp] & 0xffffu) == 32 && w[bp + 2] == 2u &&
+                comp < bound && !is_const[comp] && cp && (w[cp] & 0xffffu) == 21 && (w[cp] >> 16) >= 4 && w[cp + 2] == 32u) {
+                uint32_t scalar_ty = w[rp + 3];
+                uint32_t sp = scalar_ty < bound ? ty_pos[scalar_ty] : 0;
+                uint32_t sop = sp ? (w[sp] & 0xffffu) : 0;
+                if ((sop == 22 || sop == 21) && (w[sp] >> 16) >= 3 && w[sp + 2] == 32u) {
+                    uint32_t cur = w[bp + 3];
+                    for (uint32_t k = 4; k < n - 1 && cur && cur < bound; k++) {
+                        uint32_t tp = ty_pos[cur]; if (!tp) { cur = 0; break; }
+                        uint32_t top = w[tp] & 0xffffu, tn = w[tp] >> 16;
+                        if (top == 30) {
+                            uint32_t idx = w[i + k];
+                            if (idx >= bound || !is_const[idx] || const_val[idx] + 2u >= tn) { cur = 0; break; }
+                            cur = w[tp + 2u + const_val[idx]];
+                        } else if (top == 28 || top == 29 || top == 24) {
+                            cur = w[tp + 2];
+                        } else {
+                            cur = 0; break;
+                        }
+                    }
+                    uint32_t vp = (cur && cur < bound) ? ty_pos[cur] : 0;
+                    if (vp && (w[vp] & 0xffffu) == 23 && (w[vp] >> 16) == 4 && w[vp + 2] == scalar_ty && w[vp + 3] == 4u) {
+                        ac_cand[res_id] = 1;
+                        ac_comp[res_id] = comp;
+                        ac_vec_ty[res_id] = cur;
+                        ncand++;
+                    }
+                }
+            }
+        }
+        i += n;
+    }
+    if (!ncand) goto out;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 61 && n >= 4 && w[i + 3] < bound && ac_cand[w[i + 3]]) {
+            uint32_t ptr = w[i + 3];
+            uint32_t vp = ty_pos[ac_vec_ty[ptr]];
+            if (w[i + 1] != w[vp + 2]) bad_ptr[ptr] = 1;
+            for (uint32_t k = 4; k < n; k++) if (w[i + k] < bound && ac_cand[w[i + k]]) bad_ptr[w[i + k]] = 1;
+        } else if ((op == 65 || op == 66) && n >= 3 && w[i + 2] < bound && ac_cand[w[i + 2]]) {
+            for (uint32_t k = 3; k < n; k++) if (w[i + k] < bound && ac_cand[w[i + k]]) bad_ptr[w[i + k]] = 1;
+        } else if (op == 12 && n >= 5) {
+            for (uint32_t k = 5; k < n; k++) if (w[i + k] < bound && ac_cand[w[i + k]]) bad_ptr[w[i + k]] = 1;
+        } else if ((op == 79 || op == 82) && n >= 5) {
+            for (uint32_t k = 3; k < 5; k++) if (w[i + k] < bound && ac_cand[w[i + k]]) bad_ptr[w[i + k]] = 1;
+        } else if (op == 81 && n >= 4) {
+            if (w[i + 3] < bound && ac_cand[w[i + 3]]) bad_ptr[w[i + 3]] = 1;
+        } else {
+            uint32_t start = (n >= 3 && op != 59 && op != 62 && op != 245 && op != 246 && op != 247 &&
+                              op != 248 && op != 249 && op != 250 && op != 251 && op != 252 && op != 253 && op != 254 && op != 56) ? 3u : 1u;
+            for (uint32_t k = start; k < n; k++) if (w[i + k] < bound && ac_cand[w[i + k]]) bad_ptr[w[i + k]] = 1;
+        }
+        i += n;
+    }
+    uint32_t active_loads = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 61 && n >= 4 && w[i + 3] < bound && ac_cand[w[i + 3]] && !bad_ptr[w[i + 3]]) active_loads++;
+        i += n;
+    }
+    if (!active_loads) goto out;
+    uint32_t new_bound = bound, decl_words = 0;
+    uint32_t emit_bool_id = bool_ty ? 0 : (bool_ty = new_bound++);
+    if (emit_bool_id) decl_words += 2;
+    struct { uint32_t vec_ty, ptr_ty, emit; } ptr_map[8]; int nptr_map = 0;
+    struct { uint32_t int_ty, k[3], emit[3]; } const_map[4]; int nconst_map = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if ((op == 65 || op == 66) && n >= 6 && w[i + 2] < bound && ac_cand[w[i + 2]] && !bad_ptr[w[i + 2]]) {
+            uint32_t pid = w[i + 2], vty = ac_vec_ty[pid], cty = id_ty[ac_comp[pid]];
+            uint32_t pty = 0;
+            for (int m = 0; m < nptr_map; m++) if (ptr_map[m].vec_ty == vty) { pty = ptr_map[m].ptr_ty; break; }
+            if (!pty) {
+                for (uint32_t j = 5; j < fn;) {
+                    uint32_t jn = w[j] >> 16, jop = w[j] & 0xffff;
+                    if (jop == 32 && jn == 4 && w[j + 2] == 2u && w[j + 3] == vty) { pty = w[j + 1]; break; }
+                    j += jn;
+                }
+                if (nptr_map >= 8) goto out;
+                uint32_t emit = pty ? 0 : 1u;
+                if (!pty) { pty = new_bound++; decl_words += 4; }
+                ptr_map[nptr_map].vec_ty = vty;
+                ptr_map[nptr_map].ptr_ty = pty;
+                ptr_map[nptr_map].emit = emit;
+                nptr_map++;
+            }
+            ac_ptr_vec_ty[pid] = pty;
+            int cm = -1;
+            for (int m = 0; m < nconst_map; m++) if (const_map[m].int_ty == cty) { cm = m; break; }
+            if (cm < 0) {
+                if (nconst_map >= 4) goto out;
+                cm = nconst_map++;
+                memset(&const_map[cm], 0, sizeof const_map[cm]);
+                const_map[cm].int_ty = cty;
+                for (uint32_t j = 5; j < fn;) {
+                    uint32_t jn = w[j] >> 16, jop = w[j] & 0xffff;
+                    if (jop == 43 && jn == 4 && w[j + 1] == cty && w[j + 3] >= 1u && w[j + 3] <= 3u)
+                        const_map[cm].k[w[j + 3] - 1u] = w[j + 2];
+                    j += jn;
+                }
+                for (int c = 0; c < 3; c++) if (!const_map[cm].k[c]) {
+                    const_map[cm].k[c] = new_bound++;
+                    const_map[cm].emit[c] = 1;
+                    decl_words += 4;
+                }
+            }
+        }
+        i += n;
+    }
+    uint64_t max_nw = (uint64_t)nw + decl_words + 58ull * active_loads;
+    if (max_nw > (1u << 24)) goto out;
+    uint32_t *out = malloc((size_t)max_nw * sizeof *out);
+    if (!out) goto out;
+    memcpy(out, w, (size_t)fn * sizeof *out);
+    uint32_t o = fn;
+    if (emit_bool_id) { out[o++] = (2u << 16) | 20u; out[o++] = emit_bool_id; }
+    for (int m = 0; m < nptr_map; m++) if (ptr_map[m].emit) {
+        out[o++] = (4u << 16) | 32u; out[o++] = ptr_map[m].ptr_ty; out[o++] = 2u; out[o++] = ptr_map[m].vec_ty;
+    }
+    for (int m = 0; m < nconst_map; m++) for (int c = 0; c < 3; c++) if (const_map[m].emit[c]) {
+        out[o++] = (4u << 16) | 43u; out[o++] = const_map[m].int_ty; out[o++] = const_map[m].k[c]; out[o++] = (uint32_t)(c + 1);
+    }
+    uint32_t rewritten = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if ((op == 65 || op == 66) && n >= 6 && w[i + 2] < bound && ac_cand[w[i + 2]] && !bad_ptr[w[i + 2]]) {
+            uint32_t pid = w[i + 2];
+            out[o++] = ((n - 1u) << 16) | op;
+            out[o++] = ac_ptr_vec_ty[pid];
+            out[o++] = pid;
+            for (uint32_t k = 3; k < n - 1u; k++) out[o++] = w[i + k];
+        } else if (op == 61 && n >= 4 && w[i + 3] < bound && ac_cand[w[i + 3]] && !bad_ptr[w[i + 3]]) {
+            uint32_t scalar_ty = w[i + 1], val_id = w[i + 2], ptr_id = w[i + 3];
+            uint32_t vec_ty = ac_vec_ty[ptr_id], comp_id = ac_comp[ptr_id], cty = id_ty[comp_id];
+            const uint32_t *k = NULL;
+            for (int m = 0; m < nconst_map; m++) if (const_map[m].int_ty == cty) { k = const_map[m].k; break; }
+            uint32_t vtmp = new_bound++, c0 = new_bound++, c1 = new_bound++, c2 = new_bound++, c3 = new_bound++;
+            uint32_t e1 = new_bound++, e2 = new_bound++, e3 = new_bound++;
+            uint32_t s01 = new_bound++, s23 = new_bound++, hi = new_bound++;
+            out[o++] = (n << 16) | 61u; out[o++] = vec_ty; out[o++] = vtmp; out[o++] = ptr_id;
+            for (uint32_t m = 4; m < n; m++) out[o++] = w[i + m];
+            out[o++] = (5u << 16) | 81u; out[o++] = scalar_ty; out[o++] = c0; out[o++] = vtmp; out[o++] = 0u;
+            out[o++] = (5u << 16) | 81u; out[o++] = scalar_ty; out[o++] = c1; out[o++] = vtmp; out[o++] = 1u;
+            out[o++] = (5u << 16) | 81u; out[o++] = scalar_ty; out[o++] = c2; out[o++] = vtmp; out[o++] = 2u;
+            out[o++] = (5u << 16) | 81u; out[o++] = scalar_ty; out[o++] = c3; out[o++] = vtmp; out[o++] = 3u;
+            out[o++] = (5u << 16) | 170u; out[o++] = bool_ty; out[o++] = e1; out[o++] = comp_id; out[o++] = k[0];
+            out[o++] = (5u << 16) | 170u; out[o++] = bool_ty; out[o++] = e2; out[o++] = comp_id; out[o++] = k[1];
+            out[o++] = (5u << 16) | 170u; out[o++] = bool_ty; out[o++] = e3; out[o++] = comp_id; out[o++] = k[2];
+            out[o++] = (6u << 16) | 169u; out[o++] = scalar_ty; out[o++] = s01; out[o++] = e1; out[o++] = c1; out[o++] = c0;
+            out[o++] = (6u << 16) | 169u; out[o++] = scalar_ty; out[o++] = s23; out[o++] = e3; out[o++] = c3; out[o++] = c2;
+            out[o++] = (5u << 16) | 167u; out[o++] = bool_ty; out[o++] = hi; out[o++] = e2; out[o++] = e3;
+            out[o++] = (6u << 16) | 169u; out[o++] = scalar_ty; out[o++] = val_id; out[o++] = hi; out[o++] = s23; out[o++] = s01;
+            rewritten++;
+        } else {
+            memcpy(out + o, w + i, (size_t)n * sizeof *out);
+            o += n;
+        }
+        i += n;
+    }
+    out[3] = new_bound;
+    *nw_io = o;
+    free(w);
+    w = out;
+    { static int logged; if (logged++ < 8) VKLOG("Mali quirk: shader %016llx rewrote %u dynamic UBO vector-component loads", (unsigned long long)key, rewritten); }
+out:
+    free(ty_pos); free(id_ty); free(const_val); free(is_const); free(is_ubovar);
+    free(ac_cand); free(bad_ptr); free(ac_comp); free(ac_vec_ty); free(ac_ptr_vec_ty);
+    return w;
+}
+
 static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, int stage, uint64_t key, int init_meta) {
     uint32_t nw = *nw_io;
+    int clip_builtin = 0, clip_cap = 0;
+    int interlock_used = 0;
     int f64_used = 0, fs_discard = 0, xfb_seen = 0, depth_repl = 0; uint32_t xb = 4;
     for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n) break;
         if (op == 71 && n >= 4 && w[i + 2] == 34) w[i + 3] = (uint32_t)s->set;
+        if (op == 5364 || op == 5365) interlock_used = 1;
+        if (op == 17 && n == 2 && w[i + 1] == 32) clip_cap = 1;
+        if ((op == 72 && n == 5 && w[i + 3] == 11 && w[i + 4] == 3) ||
+            (op == 71 && n == 4 && w[i + 2] == 11 && w[i + 3] == 3)) clip_builtin = 1;
         if (op == 22 && n == 3 && w[i + 2] == 64) f64_used = 1;
         if (op == 16 && n >= 3 && w[i + 2] == 11) xfb_seen = 1;
         if (op == 16 && n >= 3 && (w[i + 2] == 12 || w[i + 2] == 14 || w[i + 2] == 15)) depth_repl = 1;
@@ -942,14 +1319,48 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
             if (drop) i += n; else for (uint32_t k = 0; k < n; k++) w[o++] = w[i++]; }
         nw = o; if (init_meta) { s->xfb = 0; VKRED_ONCE(90, "the device has no transform feedback: shaders that capture it run without"); }
     }
-    if (!f64_used) for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || op != 17) break; if (n == 2 && w[i + 1] == 10) w[i + 1] = 1; i += n; }
-    { int used = 0; for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n) break; if (op == 5364 || op == 5365) used = 1; i += n; }
-      if (!used) { uint32_t o = 5;
-        for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) { while (i < nw) w[o++] = w[i++]; break; }
+    // Shadow VS b20e095ec78448cc writes a computed ClipDistance without
+    // OpCapability ClipDistance. Reuse an unused Float64 declaration when possible.
+    int need_clip = V.has_clip_distance && clip_builtin && !clip_cap;
+    if (!f64_used) for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || op != 17) break;
+        if (n == 2 && w[i + 1] == 10) {
+            w[i + 1] = need_clip ? 32u : 1u;
+            need_clip = 0;
+        }
+        i += n;
+    }
+    if (need_clip) {
+        uint32_t *expanded = realloc(w, ((size_t)nw + 2) * sizeof *w);
+        if (expanded) {
+            w = expanded;
+            memmove(w + 7, w + 5, (nw - 5) * sizeof *w);
+            w[5] = (2u << 16) | 17u;
+            w[6] = 32;
+            nw += 2;
+        } else VKLOG("[RED] shader %016llx: no memory for ClipDistance capability", (unsigned long long)key);
+    }
+    // Capabilities and extensions precede the module body. Compact just this
+    // prefix, then move the unchanged tail once.
+    if (!interlock_used) {
+        uint32_t i = 5, o = 5;
+        while (i < nw) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+            if (!n || n > nw - i || (op != 17 && op != 10)) break;
             int drop = (op == 17 && n == 2 && (w[i + 1] == 5378 || w[i + 1] == 5363 || w[i + 1] == 5372)) ||
-                       (op == 10 && !memcmp(&w[i + 1], "SPV_EXT_fragment_shader_interlock", 33));
-            if (drop) i += n; else for (uint32_t k = 0; k < n; k++) w[o++] = w[i++]; }
-        nw = o; } }
+                       (op == 10 && n >= 10 && !memcmp(w + i + 1, "SPV_EXT_fragment_shader_interlock", 33));
+            if (!drop) {
+                if (o != i) memmove(w + o, w + i, n * sizeof *w);
+                o += n;
+            }
+            i += n;
+        }
+        if (o != i) {
+            memmove(w + o, w + i, (nw - i) * sizeof *w);
+            nw -= i - o;
+        }
+    }
     static int one_lane = -1; if (one_lane < 0) { const char *e = getenv("DM_VK_SUBGROUP_ONE_LANE"); one_lane = !(e && !atoi(e)); if (!one_lane) VKLOG("subgroups: no one-invocation rewrite (DM_VK_SUBGROUP_ONE_LANE=0)"); }
     if (one_lane) { uint32_t ops = (V.sg_size > 0 && V.sg_size < 32) ? 0 : (V.sg_stages & stage_flag(stage) ? V.sg_ops : 0); if (stage != 1 && stage != 5 && !V.sg_quad_all) ops &= ~(uint32_t)VK_SUBGROUP_FEATURE_QUAD_BIT;
       char why[64]; uint32_t n2 = 0, *w2 = spv_one_lane(w, nw, ops, &n2, why, sizeof why);
@@ -963,11 +1374,13 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
           else if (op == 12 && n >= 5 && glsl && w[i + 3] == glsl) { uint32_t *x = &w[i + 4];
               if (*x == 37) *x = 79; else if (*x == 40) *x = 80; else if (*x == 43) *x = 81; }
           i += n; } }
-    spv_shadow_gbuf_unorm8(w, nw, stage);
+    w = spv_mali_ubo_dyn_comp(w, &nw, key);
+    spv_shadow_gbuf_unorm8(w, nw, stage, key);
     if (stage == 5) spv_shadow_fast_ssss(w, nw, key);
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
     else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
+    if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);
     if (init_meta) {
         spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
         if (stage == 0) s->vs_fsq = (uint8_t)spv_is_fsq_vs(w, nw, s->in_locs, s->local[0]);
@@ -1166,15 +1579,15 @@ static uint32_t *spv_dual(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     memcpy(&o[at + 8], &w[at + 4], (size_t)(nw - at - 4) * 4); *onw = nw + 4;
     return o;
 }
-static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint32_t vi);
-VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint32_t vi) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
+static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi);
+VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     VkShaderModule m = vk_shader_module_(s, um, im, xo, fd, vi); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[3] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return m; }
-static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint32_t vi) {
+static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) {
     int dual = fd >> 1 & 1; fd &= 1;   // fd bit 1: the dual-source variant
     if (fd && (s->stage != 1 || s->depth_repl)) fd = 0;
     if (dual && s->stage != 1) dual = 0;
     if (!(um | im | xo | (uint32_t)fd | (uint32_t)dual | vi)) return s->mod;
-    if (xo == 1u << 31) {   // DM_VK_SPV_ALT
+    if (!vi && xo == 1u << 31) {   // DM_VK_SPV_ALT
         pthread_mutex_lock(&g_sh_mu); for (int i = 0; i < s->nvar; i++) if (s->var[i].um == 0 && s->var[i].im == 0 && s->var[i].xo == xo) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
         VkShaderModule m = alt_module(s); if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){0, 0, xo, 0, m}; pthread_mutex_unlock(&g_sh_mu); return m; }
     xo &= ~(1u << 31);
@@ -1183,29 +1596,31 @@ static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im,
     uint32_t *tmp_spv = NULL; const uint32_t *src_spv = s->spv; uint32_t src_nw = s->nspv;
     if (!src_spv) {
         const bent *e = g_bundle ? find(s->key) : NULL;
-        if (!e) { pthread_mutex_unlock(&g_sh_mu); return s->mod; }
+        if (!e) { pthread_mutex_unlock(&g_sh_mu); return vi ? VK_NULL_HANDLE : s->mod; }
         pthread_mutex_unlock(&g_sh_mu);
         uint32_t bnw = 0, *bw = bundle_spv(e, &bnw);
         pthread_mutex_lock(&g_sh_mu);
         for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == (fd | dual << 1) && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); free(bw); return m; }
-        if (!bw) { pthread_mutex_unlock(&g_sh_mu); return s->mod; }
+        if (!bw) { pthread_mutex_unlock(&g_sh_mu); return vi ? VK_NULL_HANDLE : s->mod; }
         if (s->spv) { free(bw); src_spv = s->spv; src_nw = s->nspv; }
         else { tmp_spv = shader_patch_spv(s, bw, &bnw, s->stage, s->key, 0); src_spv = tmp_spv; src_nw = bnw; }
     }
     uint16_t bind[64]; uint8_t kind[64]; int nb = 0;
     for (int i = 0; i < s->nbind && i < 64; i++) if ((um | im) >> i & 1) { bind[nb] = s->b[i].binding; kind[nb++] = um >> i & 1 ? 1 : 2; }
-    uint32_t nw = src_nw, *w = nb ? spv_int_images(src_spv, src_nw, bind, kind, nb, &nw) : NULL; VkShaderModule m = s->mod;
+    uint32_t nw = src_nw, *w = nb ? spv_int_images(src_spv, src_nw, bind, kind, nb, &nw) : NULL; VkShaderModule m = vi ? VK_NULL_HANDLE : s->mod;
     if (xo && (w || !nb)) { uint32_t n2 = 0, *w2 = spv_add_outputs(w ? w : src_spv, nw, xo, &n2); free(w); w = w2; nw = n2;
         if (w && s->stage == 0) { uint32_t n3 = 0, *w3 = spv_vs_init(w, nw, &n3); if (w3) { free(w); w = w3; nw = n3; } } }   // the added outputs start as (0, 0, 0, 1) too
     if (fd && (w || !(nb || xo))) { uint32_t n2 = 0, *w2 = spv_frag_depth(w ? w : src_spv, nw, &n2); free(w); w = w2; nw = n2; }
     if (dual && (w || !(nb || xo || fd))) { uint32_t n2 = 0, *w2 = spv_dual(w ? w : src_spv, nw, &n2); free(w); w = w2; nw = n2; }
-    if (vi) { uint32_t n2 = 0, *w2 = spv_vertex_signedness(w ? w : src_spv, nw, vi, &n2); free(w); w = w2; nw = n2; }
+    if (vi && (w || !(nb || xo || fd || dual))) { uint32_t n2 = 0, *w2 = spv_vertex_signedness(w ? w : src_spv, nw, vi, &n2); free(w); w = w2; nw = n2; }
     free(tmp_spv);
     if (w) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
-        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual); }
+        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = vi ? VK_NULL_HANDLE : s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual); }
         else VKLOG("shader %016llx: variant for bindings %#llx (uint texels) %#llx (int texels), outputs added %#x, fragment depth written %d, dual source %d", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual);
         free(w); }
     else VKLOG("[RED] shader %016llx: no variant could be made (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual);
+    // A base module with incompatible vertex types cannot be submitted as a fallback.
+    if (vi && !m) { pthread_mutex_unlock(&g_sh_mu); return VK_NULL_HANDLE; }
     if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){um, im, xo, fd | dual << 1, m, vi};
     pthread_mutex_unlock(&g_sh_mu);
     return m;

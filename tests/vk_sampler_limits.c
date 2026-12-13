@@ -22,6 +22,11 @@ static VkResult capture_sampler(VkDevice dev,const VkSamplerCreateInfo *info,con
 #define vkCreateSampler capture_sampler
 #define VKRED_ONCE(...) ((void)0)
 #define LOG(...) ((void)0)
+static uint64_t test_game_id;
+#define DM_GAME_PROGRAM_ID test_game_id
+#define NVN_WRAP_MODE_REPEAT 1
+#define NVN_WRAP_MODE_MIRRORED_REPEAT 6
+int dm_program_index(void) { return 1; }
 #include "sampler_production.h"
 #undef vkCreateSampler
 static void check(const char *what,float got,float want) {
@@ -29,6 +34,7 @@ static void check(const char *what,float got,float want) {
 }
 int main(int argc,char **argv) {
     assert(argc==3);int mode=atoi(argv[1]),row=atoi(argv[2]);
+    test_game_id = mode == 3 ? 0x01005EA01C0FC000ull : 0;
 #ifdef REAL_VULKAN
     VkApplicationInfo application={VK_STRUCTURE_TYPE_APPLICATION_INFO,NULL,"sampler-limit-probe",0,NULL,0,VK_API_VERSION_1_1};
     VkInstanceCreateInfo instance_info={VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,NULL,0,&application};

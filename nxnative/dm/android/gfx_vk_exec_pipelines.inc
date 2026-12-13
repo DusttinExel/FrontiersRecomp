@@ -65,6 +65,14 @@ typedef struct {
     uint32_t clip_neg1, alt, fdz, dual, gs_split;   // fdz: fragment depth; dual: dual-source blending; gs_split: separated geometry effects/rasterization
     uint64_t um[3], im[3];   // each stage's sampled bindings given integer views (vk_shader_module)
 } pkey;
+// Binding 16 is a logical sentinel in both live and prewarmed keys.
+// At most 16 attributes, so a default attribute leaves a real slot free.
+static uint32_t default_vertex_slot(const pkey *k) {
+    uint32_t available = 0xffffu;
+    for (uint32_t i = 0; i < k->nbind; i++)
+        if (k->bind[i].binding < 16) available &= ~(1u << k->bind[i].binding);
+    return available ? (uint32_t)__builtin_ctz(available) : 16u;
+}
 static nvn_hmap g_pipes = {.klen = sizeof(pkey)}; static pthread_mutex_t g_pipe_mu = PTHREAD_MUTEX_INITIALIZER;   // the replay thread and the prewarm threads
 // Only this append-only table uses the precomputed pipeline hash. All callers
 // hold g_pipe_mu. Keys remain byte-compared, including on hash collisions.
@@ -211,9 +219,11 @@ static void pipe_record(const pkey *k) {   // (under g_pipe_mu: only queued here
 extern __attribute__((weak)) void dm_android_temps(int *soc, int *bat);
 extern __attribute__((weak)) int dm_android_thermal_status(void);
 static pkey *g_pw; static size_t g_pw_n; static volatile size_t g_pw_next, g_pw_done;
+static _Thread_local int tl_in_prewarm;
 static void *prewarm_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk prewarm");
-    setpriority(PRIO_PROCESS, 0, 15);   // keep prewarm at background priority so it does not compete with gameplay or soak SoC clocks
+    tl_in_prewarm = 1;
+    setpriority(PRIO_PROCESS, 0, 19);   // keep prewarm at lowest background priority so it does not compete with gameplay or soak SoC clocks
     if (dm_perf_guest_thread) dm_perf_guest_thread();
     for (;;) {
         size_t i = __atomic_fetch_add(&g_pw_next, 1, __ATOMIC_RELAXED); if (i >= g_pw_n) break;
@@ -241,14 +251,14 @@ static void *prewarm_thread(void *arg) {
         if (p != (VkPipeline)1 && (!had || had == PIPE_PENDING)) pipe_map_put(k, kh, p);
         else if (p != (VkPipeline)1) vkDestroyPipeline(V.dev, p, NULL);
         pthread_mutex_unlock(&g_pipe_mu);
-        static size_t compiled;
-        size_t c = __atomic_add_fetch(&compiled, 1, __ATOMIC_RELAXED);
-        if ((c & 1u) == 0 && (dm_android_temps || dm_android_thermal_status)) {
+        if (dm_android_temps || dm_android_thermal_status) {
             int soc = -1000, bat = -1000, ts = dm_android_thermal_status ? dm_android_thermal_status() : -1;
             if (dm_android_temps) dm_android_temps(&soc, &bat);
             if (soc >= 68 || bat >= 38 || ts >= 2) { struct timespec sl = {0, 120000000}; nanosleep(&sl, NULL); }
-            else if (soc >= 60 || bat >= 36 || ts >= 1) { struct timespec sl = {0, 45000000}; nanosleep(&sl, NULL); }
-            else { struct timespec sl = {0, 15000000}; nanosleep(&sl, NULL); }
+            else if (soc >= 60 || bat >= 36 || ts >= 1) { struct timespec sl = {0, 50000000}; nanosleep(&sl, NULL); }
+            else { struct timespec sl = {0, 25000000}; nanosleep(&sl, NULL); }
+        } else {
+            struct timespec sl = {0, 25000000}; nanosleep(&sl, NULL);
         }
 finished:;
         // Count every consumed record, including ones already built by the
@@ -292,7 +302,7 @@ static void prewarm_start(void) {
 // at its title scene, with no log line to say which pipeline or which thread; and a pipeline that crashes is never recorded for the prewarm, so every run met it again.
 // A slot per thread in a build: the crash dump prints each (the crashing thread's marked), with the shaders and the state that pick the driver's compile
 enum { NBUILD = 16 };
-static struct { _Atomic int tid; volatile int phase; char what[400]; } g_build[NBUILD];   // phase 0: claimed, 1: making shader modules, 2: in the driver's pipeline compile
+static struct { _Atomic int tid; volatile int phase; char what[1024]; } g_build[NBUILD];   // phase 0: claimed, 1: making shader modules, 2: in the driver's pipeline compile
 static int build_begin(void) {   // the slot, or -1 when all are taken (nothing noted)
     int me = gettid(); for (int i = 0; i < NBUILD; i++) { int z = 0; if (atomic_compare_exchange_strong(&g_build[i].tid, &z, me)) { g_build[i].phase = 0; return i; } }
     return -1;
@@ -307,36 +317,103 @@ static void build_dump(void) {   // (the crash handler: no locks, no allocation)
     if (!n) fprintf(stderr, "[dm] [vk] no pipeline was being built\n");
 }
 static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshader_t *const stg_in[3]) {
+    if (k->ncol > V.props.limits.maxColorAttachments) {
+        VKRED_ONCE(177, "pipeline requests %u colour attachments, device limit is %u: shaders %016llx %016llx",
+                    k->ncol, V.props.limits.maxColorAttachments,
+                    (unsigned long long)k->key[0], (unsigned long long)k->key[1]);
+        return (VkPipeline)1;
+    }
     // DM_VK_PIPE_LOG: one line per pipeline built, with the state that decides how a material is drawn (shaders, cull/front, depth test/write/func,
     // colour formats, blend). For a game where some materials render wrong and others do not, the lines of the wrong material name the state to compare.
-    { static int on = -1; if (on < 0) on = getenv("DM_VK_PIPE_LOG") ? atoi(getenv("DM_VK_PIPE_LOG")) : 0;
-      if (on > 0) { static int n; if (n++ < 600)
-        VKLOG("pipeline %d: shaders %016llx %016llx %016llx topo %u cull %u front %u mode %u depth test %u write %u func %u stencil %u | colour targets %u (formats %u %u %u %u) depth format %u | samples %u a2c %u blend %u logic %u/%u | attrs %u binds %u",
-              n, (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2], k->topo, k->cull, k->front, k->mode,
-              k->dt, k->dw, k->df, k->st, k->ncol, k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->dfmt, k->samples, k->a2c, k->blend_en, k->logic_en, k->logic_op, k->nattr, k->nbind); } }
+    static _Atomic int pipe_log = -1;
+    static _Atomic unsigned logged_pipes;
+    int log_mode = atomic_load_explicit(&pipe_log, memory_order_relaxed);
+    if (log_mode < 0) {
+        const char *setting = getenv("DM_VK_PIPE_LOG");
+        log_mode = setting ? atoi(setting) : 0;
+        atomic_store_explicit(&pipe_log, log_mode, memory_order_relaxed);
+    }
+    unsigned log_index = log_mode > 0 ? atomic_fetch_add_explicit(&logged_pipes, 1, memory_order_relaxed) + 1 : 0;
+    if (log_index && log_index <= 600 && log_mode != 2)
+        VKLOG("pipeline %u: shaders %016llx %016llx %016llx topo %u cull %u front %u mode %u depth test %u write %u func %u stencil %u | colour targets %u (formats %u %u %u %u) depth format %u | samples %u a2c %u blend %u logic %u/%u | attrs %u binds %u",
+              log_index, (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2], k->topo, k->cull, k->front, k->mode,
+              k->dt, k->dw, k->df, k->st, k->ncol, k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->dfmt, k->samples, k->a2c, k->blend_en, k->logic_en, k->logic_op, k->nattr, k->nbind);
     VkPipeline p; vkshader_t *stg[3] = {stg_in[0], stg_in[1], stg_in[2] ? vk_shader_gs_topo(stg_in[2], (VkPrimitiveTopology)k->topo) : NULL};
     if (k->gs_split && (k->gs_split > 2 || !stg[2] || !vk_shader_gs_split_ready(stg[2]))) return (VkPipeline)1;
+    uint64_t vi_flip = 0;
+    if (stg[0]) for (uint32_t a = 0; a < k->nattr; a++) {
+        uint32_t l = k->attr[a].loc; int kind = vertex_integer_kind((VkFormat)k->attr[a].fmt);
+        if (l >= 16) continue;
+        int declared = (stg[0]->local[1] >> l & 1) ? 1 : (stg[0]->local[2] >> l & 1) ? 2 : 0;
+        // Four 16-location planes: flip sign, fetch UINT, fetch SINT, fetch float.
+        if (kind != declared) {
+            unsigned plane = !kind ? 3 : declared ? 0 : kind == 2 ? 1 : 2;
+            vi_flip |= UINT64_C(1) << (16 * plane + l);
+        }
+    }
+    VkVertexInputAttributeDescription ad[16]; VkVertexInputBindingDescription bd[17]; VkVertexInputBindingDivisorDescriptionEXT dd[17]; uint32_t ndd = 0;
+    uint32_t fallback = default_vertex_slot(k);
+    for (uint32_t i = 0; i < k->nattr; i++) {
+        const typeof(k->attr[0]) *a = &k->attr[i];
+        VkFormat fmt = (VkFormat)a->fmt;
+        uint32_t off = a->off;
+        ad[i] = (VkVertexInputAttributeDescription){a->loc, a->binding == 16 ? fallback : a->binding, fmt, off};
+    }
+    for (uint32_t i = 0; i < k->nbind; i++) {
+        uint32_t slot = k->bind[i].binding == 16 ? fallback : k->bind[i].binding;
+        bd[i] = (VkVertexInputBindingDescription){slot, k->bind[i].stride, (VkVertexInputRate)k->bind[i].rate};
+        if (k->bind[i].rate && k->bind[i].divisor > 1) {
+            if (V.has_divisor) dd[ndd++] = (VkVertexInputBindingDivisorDescriptionEXT){slot, k->bind[i].divisor};
+            else VKRED_ONCE(176, "vertex stream stepping per %u instances on a device without vertexAttributeInstanceRateDivisor: read per instance", k->bind[i].divisor); } }
     int bs = build_begin();
-    if (bs >= 0) { snprintf(g_build[bs].what, sizeof g_build[bs].what, "graphics pipeline, shaders %016llx %016llx %016llx; topology %u, polygon mode %u, samples %u, "
-            "%u colour targets (formats %u %u %u %u), depth format %u; raster discard %u, fragment depth variant %u, dual source %u, transform feedback %d, logic op %u, "
-            "vertex attributes %u in %u bindings, integer-texel views %#llx/%#llx %#llx/%#llx, alternative code %u",
-            (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2], k->topo, k->mode, k->samples, k->ncol, k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3],
-            k->dfmt, k->raster_discard, k->fdz, k->dual, stg[0] ? stg[0]->xfb : 0, k->logic_en ? k->logic_op : 0, k->nattr, k->nbind,
-            (unsigned long long)k->um[0], (unsigned long long)k->im[0], (unsigned long long)k->um[1], (unsigned long long)k->im[1], k->alt); g_build[bs].phase = 1; }
+    if (bs >= 0) {
+        char *dst = g_build[bs].what; size_t cap = sizeof g_build[bs].what; int used = snprintf(dst, cap,
+            "graphics pipeline, shaders %016llx %016llx %016llx; topo %u mode %u samples %u; %u colours [%u,%u,%u,%u,%u,%u,%u,%u] depth %u; "
+            "discard %u fdz %u dual %u xfb %d logic %u; attrs %u binds %u vi_type %#llx;",
+            (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2], k->topo, k->mode, k->samples,
+            k->ncol, k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->cfmt[4], k->cfmt[5], k->cfmt[6], k->cfmt[7],
+            k->dfmt, k->raster_discard, k->fdz, k->dual, stg[0] ? stg[0]->xfb : 0, k->logic_en ? k->logic_op : 0, k->nattr, k->nbind, (unsigned long long)vi_flip);
+        if (used < 0) used = 0;
+        size_t pos = (size_t)used < cap ? (size_t)used : cap - 1;
+        for (uint32_t a = 0; a < k->nattr && pos < cap - 1; a++) {
+            const VkVertexInputAttributeDescription *v = &ad[a];
+            used = snprintf(dst + pos, cap - pos, " a%u=b%u:f%u+%u", v->location, v->binding, v->format, v->offset);
+            if (used < 0) break;
+            pos += (size_t)used < cap - pos ? (size_t)used : cap - pos - 1;
+        }
+        for (uint32_t b = 0; b < k->nbind && pos < cap - 1; b++) {
+            const typeof(k->bind[0]) *v = &k->bind[b];
+            used = snprintf(dst + pos, cap - pos, " b%u=s%u/r%u/d%u", bd[b].binding, v->stride, v->rate, v->divisor);
+            if (used < 0) break;
+            pos += (size_t)used < cap - pos ? (size_t)used : cap - pos - 1;
+        }
+        if (log_mode == 2 && log_index <= 600)
+            VKLOG("pipeline %u cull %u front %u depth %u/%u/%u stencil %u default slot %d: %s",
+                  log_index, k->cull, k->front, k->dt, k->dw, k->df, k->st, k->nbind && k->bind[k->nbind - 1].binding == 16 ? (int)fallback : -1, dst);
+        g_build[bs].phase = 1;
+    }
     VkPipelineShaderStageCreateInfo ss[3]; uint32_t ns = 0;
     VkShaderStageFlagBits fl[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
     // the outputs each stage must declare for the next (vk_shader_module): vertex → geometry or fragment, geometry → fragment
     const vkshader_t *fs = stg[1] && !k->raster_discard ? stg[1] : NULL; uint32_t xo[3] = {0};
+    uint32_t fs_out_locs = fs ? fs->out_locs : 0;
+    uint32_t fs_out_end = fs_out_locs ? 32u - (uint32_t)__builtin_clz(fs_out_locs) : 0;
+    if (fs_out_end > V.props.limits.maxFragmentOutputAttachments) {
+        VKRED_ONCE(180, "fragment shader %016llx writes through location %u, device fragment-output limit is %u",
+                    (unsigned long long)fs->key, fs_out_end - 1, V.props.limits.maxFragmentOutputAttachments);
+        build_end(bs);
+        return (VkPipeline)1;
+    }
     if (stg[0]) xo[0] = (stg[2] ? stg[2]->in_locs : fs ? fs->in_locs : 0) & ~stg[0]->out_locs;
     if (stg[2]) xo[2] = (fs ? fs->in_locs : 0) & ~stg[2]->out_locs;
-    uint32_t vi_flip = 0;
-    if (stg[0]) for (uint32_t a = 0; a < k->nattr; a++) {
-        uint32_t l = k->attr[a].loc; int kind = vertex_integer_kind((VkFormat)k->attr[a].fmt);
-        if ((kind == 2 && (stg[0]->local[1] >> l & 1)) || (kind == 1 && (stg[0]->local[2] >> l & 1))) vi_flip |= 1u << l;
-    }
     for (int i = 0; i < 3; i++) if (stg[i] && !(i == 1 && k->raster_discard)) {
         VkShaderModule mod = i == 2 && k->gs_split ? stg[i]->gs_mod[k->gs_split - 1] :
             vk_shader_module(stg[i], k->um[i], k->im[i], k->alt && !k->um[i] && !k->im[i] && !xo[i] ? 1u << 31 : xo[i], i == 1 ? (k->fdz ? 1 : 0) | (k->dual ? 2 : 0) : 0, i == 0 ? vi_flip : 0);
+        if (!mod) {
+            VKLOG("[RED] missing shader %016llx, stage %d, vertex mask %#llx", (unsigned long long)stg[i]->key, i, (unsigned long long)vi_flip);
+            build_end(bs);
+            return (VkPipeline)1;
+        }
         ss[ns++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, vk_sg_pin(fl[i], NULL), 0, fl[i], mod, "main", NULL};   // (pNext: DM_VK_SUBGROUP_PIN)
     }
     int flat = (int)k->debug_mode;
@@ -347,12 +424,6 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     }
     if (flat) { static int n; if (n++ < 12) VKLOG("debugging: vertex shader %016llx with fragment %016llx: mode %d (1 magenta, 2 no depth test, 4 no blending); %u colour targets, blending %#x (target 0: src %u dst %u op %u, alpha src %u dst %u op %u, write mask %#x), depth test %u write %u func %u",
         (unsigned long long)stg[0]->key, (unsigned long long)fs->key, flat, k->ncol, k->blend_en, k->bl[0].src, k->bl[0].dst, k->bl[0].eq, k->bl[0].srca, k->bl[0].dsta, k->bl[0].eqa, k->wmask[0], k->dt, k->dw, k->df); }
-    VkVertexInputAttributeDescription ad[16]; VkVertexInputBindingDescription bd[17]; VkVertexInputBindingDivisorDescriptionEXT dd[17]; uint32_t ndd = 0;
-    for (uint32_t i = 0; i < k->nattr; i++) ad[i] = (VkVertexInputAttributeDescription){k->attr[i].loc, k->attr[i].binding, (VkFormat)k->attr[i].fmt, k->attr[i].off};
-    for (uint32_t i = 0; i < k->nbind; i++) { bd[i] = (VkVertexInputBindingDescription){k->bind[i].binding, k->bind[i].stride, (VkVertexInputRate)k->bind[i].rate};
-        if (k->bind[i].rate && k->bind[i].divisor > 1) {
-            if (V.has_divisor) dd[ndd++] = (VkVertexInputBindingDivisorDescriptionEXT){k->bind[i].binding, k->bind[i].divisor};
-            else VKRED_ONCE(176, "vertex stream stepping per %u instances on a device without vertexAttributeInstanceRateDivisor: read per instance", k->bind[i].divisor); } }
     VkPipelineVertexInputDivisorStateCreateInfoEXT dvs = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, NULL, ndd, dd};
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, ndd ? &dvs : NULL, 0, k->nbind, bd, k->nattr, ad};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, (VkPrimitiveTopology)k->topo, k->restart};
@@ -385,8 +456,10 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     if (!prp && !V.has_dynrender) { build_end(bs); return (VkPipeline)1; }   // no compatible render pass and no dynamic rendering: no valid pipeline (pass_commit skips such passes)
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, prp ? NULL : &rci, 0, ns, ss, &vi, &ia, NULL, &vs, &rs, &ms, &ds, &cb, &dy, layout, prp, 0, VK_NULL_HANDLE, -1};
     if (bs >= 0) g_build[bs].phase = 2;
+    vk_pipeline_cache_pipeline_begin();
     VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &p);
-    vk_pipeline_cache_changed();
+    vk_pipeline_cache_pipeline_end();
+    if (!tl_in_prewarm) vk_pipeline_cache_changed();
     build_end(bs);
     static uint64_t n; uint64_t c = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (r) { LOG("[RED] [vk] graphics pipeline failed (%d): shaders %016llx %016llx %016llx", r, (unsigned long long)k->key[0], (unsigned long long)k->key[1], (unsigned long long)k->key[2]); p = (VkPipeline)1; }

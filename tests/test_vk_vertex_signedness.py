@@ -5,7 +5,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = r'''
 #include <assert.h>
+#include <stdlib.h>
+static int fail_at = -1, allocations;
+static void *test_malloc(size_t size) { return allocations++ == fail_at ? NULL : malloc(size); }
+static void *test_calloc(size_t count, size_t size) { return allocations++ == fail_at ? NULL : calloc(count, size); }
+#define malloc test_malloc
+#define calloc test_calloc
 #include "vk_spv_vertex.h"
+#undef malloc
+#undef calloc
 int main(void) {
     uint32_t w[] = {
         0x07230203,0x10000,0,32,0,
@@ -41,7 +49,32 @@ int main(void) {
         assert(types[component].op==32 && types[component].b==scalar);
         free(o);
     }
+    // Fetch float for an integer register, then exercise both integer fetch types.
+    uint32_t nf=0, *f=spv_vertex_signedness(w,sizeof(w)/4,UINT64_C(2)<<48,&nf);
+    assert(f);
+    for (unsigned plane=1; plane<=2; plane++) {
+        uint32_t nr=0, *r=spv_vertex_signedness(f,nf,UINT64_C(2)<<(16*plane),&nr);
+        assert(r);
+        spv_vtype ty[128]={0};
+        unsigned checked=0;
+        for (uint32_t i=5;i<nr;i+=r[i]>>16) {
+            unsigned op=r[i]&65535;
+            if (op==21 || op==23 || op==32) ty[r[i+1]]=(spv_vtype){op,r[i+2],r[i+3]};
+            if (op==59 && r[i+2]==5) {
+                spv_vtype scalar=ty[ty[ty[r[i+1]].b].a];
+                assert(scalar.op==21 && scalar.b==plane-1);
+                checked++;
+            }
+        }
+        assert(checked==1);
+        free(r);
+    }
+    free(f);
     uint32_t n=0; assert(!spv_vertex_signedness(w,sizeof(w)/4,0,&n));
+    for (fail_at=0; fail_at<4; fail_at++) {
+        allocations=0; n=0;
+        assert(!spv_vertex_signedness(w,sizeof(w)/4,2,&n));
+    }
     return 0;
 }
 '''

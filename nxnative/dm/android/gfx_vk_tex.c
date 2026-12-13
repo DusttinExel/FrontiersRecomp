@@ -17,6 +17,7 @@
 
 extern __attribute__((weak)) AAssetManager *dm_front_assets(void);
 extern __attribute__((weak)) int dm_overlay_xbox_layout(void);
+extern __attribute__((weak)) int dm_overlay_pad_style(void);
 
 #define SHADOW_BTNIMG_BYTES 491520u
 #define SONIC_BTNIMG_BYTES  774144u
@@ -25,9 +26,13 @@ extern __attribute__((weak)) int dm_overlay_xbox_layout(void);
 static _Atomic uint32_t g_pad_btnimg_gen = 1;
 static pthread_mutex_t g_btnimg_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_shadow_btnimg_orig;
+static uint8_t *g_sonic_pltf1_orig;
+static uint8_t *g_sonic_pltf1_ps;
 static uint8_t *g_sonic_pltf2_orig;
 static uint8_t *g_sonic_pltf2_xbox;
+static uint8_t *g_sonic_pltf2_ps;
 static uint8_t *g_sonic_xbox_rows;
+static uint8_t *g_sonic_ps_rows;
 
 void vk_tex_pad_layout_changed(void) { atomic_fetch_add(&g_pad_btnimg_gen, 1); }
 
@@ -40,34 +45,45 @@ static uint64_t btnimg_fnv1a64(const uint8_t *p, size_t n) {
     return h;
 }
 
-static const uint8_t *shadow_xbox_btnimg_bc7(void) {
+static const uint8_t *btnimg_asset_bc7(const char *asset_name, size_t expected_bytes, uint8_t **cache_slot, int *tried_slot) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static uint8_t *cached = NULL;
-    static int tried = 0;
     pthread_mutex_lock(&mu);
-    if (!tried) {
-        tried = 1;
+    if (!*tried_slot) {
+        *tried_slot = 1;
         AAssetManager *am = dm_front_assets ? dm_front_assets() : NULL;
-        AAsset *a = am ? AAssetManager_open(am, "overlay/shadow_xbox_btnimg.bc7.z", AASSET_MODE_BUFFER) : NULL;
+        AAsset *a = am ? AAssetManager_open(am, asset_name, AASSET_MODE_BUFFER) : NULL;
         if (a) {
             off_t clen = AAsset_getLength(a);
             const void *cbuf = AAsset_getBuffer(a);
             if (clen > 0 && cbuf) {
-                uint8_t *raw = malloc(SHADOW_BTNIMG_BYTES);
-                uLongf dst_len = SHADOW_BTNIMG_BYTES;
-                if (raw && uncompress(raw, &dst_len, (const Bytef *)cbuf, (uLong)clen) == Z_OK && dst_len == SHADOW_BTNIMG_BYTES) {
-                    cached = raw;
-                    VKLOG("[input] loaded Xbox button atlas asset (%lu -> %lu bytes BC7)", (unsigned long)clen, (unsigned long)dst_len);
+                uint8_t *raw = malloc(expected_bytes);
+                uLongf dst_len = (uLongf)expected_bytes;
+                if (raw && uncompress(raw, &dst_len, (const Bytef *)cbuf, (uLong)clen) == Z_OK && dst_len == expected_bytes) {
+                    *cache_slot = raw;
+                    VKLOG("[input] loaded button atlas asset %s (%lu -> %lu bytes BC7)", asset_name, (unsigned long)clen, (unsigned long)dst_len);
                 } else {
                     free(raw);
-                    VKLOG("[input] failed to decompress overlay/shadow_xbox_btnimg.bc7.z (len=%ld)", (long)clen);
+                    VKLOG("[input] failed to decompress %s (len=%ld)", asset_name, (long)clen);
                 }
             }
             AAsset_close(a);
         }
     }
+    const uint8_t *ret = *cache_slot;
     pthread_mutex_unlock(&mu);
-    return cached;
+    return ret;
+}
+static const uint8_t *shadow_xbox_btnimg_bc7(void) {
+    static uint8_t *cached = NULL; static int tried = 0;
+    return btnimg_asset_bc7("overlay/shadow_xbox_btnimg.bc7.z", SHADOW_BTNIMG_BYTES, &cached, &tried);
+}
+static const uint8_t *shadow_ps_btnimg_bc7(void) {
+    static uint8_t *cached = NULL; static int tried = 0;
+    return btnimg_asset_bc7("overlay/shadow_ps_btnimg.bc7.z", SHADOW_BTNIMG_BYTES, &cached, &tried);
+}
+static const uint8_t *sonic_ps_band_bc7(void) {
+    static uint8_t *cached = NULL; static int tried = 0;
+    return btnimg_asset_bc7("overlay/sonic_ps_band.bc7.z", SONIC_PLT_BAND_BYTES, &cached, &tried);
 }
 
 static int is_shadow_btnimg_candidate(const tex_t *t, const vkimg_t *im) {
@@ -91,18 +107,33 @@ static void sonic_swap_face_cells(uint8_t *band_top_row, unsigned c0, unsigned c
 }
 
 // g_btnimg_mu held.
-static void sonic_build_pltf2_xbox_locked(void) {
-    if (g_sonic_pltf2_xbox || !g_sonic_pltf2_orig || !g_sonic_xbox_rows) return;
-    uint8_t *xb = malloc(SONIC_BTNIMG_BYTES);
-    if (!xb) return;
-    memcpy(xb, g_sonic_pltf2_orig, SONIC_BTNIMG_BYTES);
-    memcpy(xb + 2u * SONIC_PLT_BAND_BYTES, g_sonic_xbox_rows, SONIC_PLT_BAND_BYTES);
-    g_sonic_pltf2_xbox = xb;
+static void sonic_build_pltf2_variants_locked(void) {
+    if (!g_sonic_pltf2_orig) return;
+    if (!g_sonic_pltf2_xbox && g_sonic_xbox_rows) {
+        uint8_t *xb = malloc(SONIC_BTNIMG_BYTES);
+        if (xb) {
+            memcpy(xb, g_sonic_pltf2_orig, SONIC_BTNIMG_BYTES);
+            memcpy(xb + 2u * SONIC_PLT_BAND_BYTES, g_sonic_xbox_rows, SONIC_PLT_BAND_BYTES);
+            g_sonic_pltf2_xbox = xb;
+        }
+    }
+    if (!g_sonic_pltf2_ps && g_sonic_ps_rows) {
+        uint8_t *ps = malloc(SONIC_BTNIMG_BYTES);
+        if (ps) {
+            memcpy(ps, g_sonic_pltf2_orig, SONIC_BTNIMG_BYTES);
+            memcpy(ps + 2u * SONIC_PLT_BAND_BYTES, g_sonic_ps_rows, SONIC_PLT_BAND_BYTES);
+            g_sonic_pltf2_ps = ps;
+        }
+    }
+}
+static int current_pad_style(void) {
+    if (dm_overlay_pad_style) return dm_overlay_pad_style();
+    return (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
 }
 
 static const uint8_t *btnimg_inspect_and_get(vkimg_t *im, const uint8_t *tight, uint32_t w, uint32_t h, size_t bytes, const char *via) {
     if (!im || !tight || im->orig_levels != 1 || im->layers != 1 || (im->nvn_format != 0x4d && im->nvn_format != 0x4e)) return NULL;
-    int xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+    int style = current_pad_style();
 
     if (w == 768 && h == 640 && bytes == SHADOW_BTNIMG_BYTES) {
         if (!im->is_shadow_btnimg) {
@@ -118,56 +149,79 @@ static const uint8_t *btnimg_inspect_and_get(vkimg_t *im, const uint8_t *tight, 
             VKLOG("[input] matched Shadow button atlas via %s (%ux%u fmt %#x)", via, w, h, im->nvn_format);
         }
         im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
-        return xbox ? shadow_xbox_btnimg_bc7() : NULL;
+        return style == 2 ? shadow_ps_btnimg_bc7() : style == 1 ? shadow_xbox_btnimg_bc7() : NULL;
     }
 
     if (w == 1344 && h == 576 && bytes == SONIC_BTNIMG_BYTES) {
-        uint64_t h4k = im->is_shadow_btnimg == 2 ? 0xbd01e817dfeb741fULL : btnimg_fnv1a64(tight, 4096);
-        if (h4k == 0x5d5a2bb80ec406c1ULL) {
+        uint64_t h4k = im->is_shadow_btnimg == 2 ? 0xbd01e817dfeb741fULL
+                     : im->is_shadow_btnimg == 3 ? 0x5d5a2bb80ec406c1ULL
+                     : btnimg_fnv1a64(tight, 4096);
+        if (im->is_shadow_btnimg == 3 || h4k == 0x5d5a2bb80ec406c1ULL) {
             pthread_mutex_lock(&g_btnimg_mu);
-            int need = !g_sonic_xbox_rows;
+            int need = !g_sonic_xbox_rows || !g_sonic_ps_rows || !g_sonic_pltf1_orig || !g_sonic_pltf1_ps;
             pthread_mutex_unlock(&g_btnimg_mu);
-            if (need && btnimg_fnv1a64(tight, SONIC_BTNIMG_BYTES) == 0x72ac530b8aee55f4ULL) {
-                uint8_t *rows = malloc(SONIC_PLT_BAND_BYTES);
-                if (rows) {
-                    memcpy(rows, tight + SONIC_PLT_BAND_BYTES, SONIC_PLT_BAND_BYTES);
-                    sonic_swap_face_cells(rows, 0, 1);
-                    sonic_swap_face_cells(rows, 2, 3);
+            if (need && (im->is_shadow_btnimg == 3 || btnimg_fnv1a64(tight, SONIC_BTNIMG_BYTES) == 0x72ac530b8aee55f4ULL)) {
+                uint8_t *rows_xb = malloc(SONIC_PLT_BAND_BYTES);
+                uint8_t *rows_ps = malloc(SONIC_PLT_BAND_BYTES);
+                uint8_t *p1_orig = malloc(SONIC_BTNIMG_BYTES);
+                uint8_t *p1_ps = malloc(SONIC_BTNIMG_BYTES);
+                if (rows_xb && rows_ps && p1_orig && p1_ps) {
+                    memcpy(rows_xb, tight + SONIC_PLT_BAND_BYTES, SONIC_PLT_BAND_BYTES);
+                    sonic_swap_face_cells(rows_xb, 0, 1);
+                    sonic_swap_face_cells(rows_xb, 2, 3);
+                    const uint8_t *ps_band = sonic_ps_band_bc7();
+                    memcpy(rows_ps, ps_band ? ps_band : tight, SONIC_PLT_BAND_BYTES);
+                    sonic_swap_face_cells(rows_ps, 0, 1);
+                    sonic_swap_face_cells(rows_ps, 2, 3);
+                    memcpy(p1_orig, tight, SONIC_BTNIMG_BYTES);
+                    memcpy(p1_ps, tight, SONIC_BTNIMG_BYTES);
+                    memcpy(p1_ps + SONIC_PLT_BAND_BYTES, ps_band ? ps_band : tight, SONIC_PLT_BAND_BYTES);
                     int notify = 0;
                     pthread_mutex_lock(&g_btnimg_mu);
-                    if (!g_sonic_xbox_rows) {
-                        g_sonic_xbox_rows = rows;
-                        rows = NULL;
-                        if (g_sonic_pltf2_orig) {
-                            sonic_build_pltf2_xbox_locked();
-                            notify = (g_sonic_pltf2_xbox != NULL);
-                        }
+                    if (!g_sonic_xbox_rows) { g_sonic_xbox_rows = rows_xb; rows_xb = NULL; }
+                    if (!g_sonic_ps_rows) { g_sonic_ps_rows = rows_ps; rows_ps = NULL; }
+                    if (!g_sonic_pltf1_orig) { g_sonic_pltf1_orig = p1_orig; p1_orig = NULL; }
+                    if (!g_sonic_pltf1_ps) { g_sonic_pltf1_ps = p1_ps; p1_ps = NULL; }
+                    if (g_sonic_pltf2_orig) {
+                        sonic_build_pltf2_variants_locked();
+                        notify = (g_sonic_pltf2_xbox != NULL || g_sonic_pltf2_ps != NULL);
                     }
                     pthread_mutex_unlock(&g_btnimg_mu);
-                    free(rows);
-                    VKLOG("[input] cached Sonic Xbox button rows via %s", via);
+                    VKLOG("[input] cached Sonic Xbox/PlayStation button rows via %s", via);
                     if (notify) vk_tex_pad_layout_changed();
                 }
+                free(rows_xb); free(rows_ps); free(p1_orig); free(p1_ps);
             }
-            return NULL;
+            if (!im->is_shadow_btnimg) {
+                im->is_shadow_btnimg = 3;
+                VKLOG("[input] matched Sonic PC/Console button atlas via %s (%ux%u fmt %#x)", via, w, h, im->nvn_format);
+            }
+            im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
+            const uint8_t *ret = NULL;
+            if (style == 2) {
+                pthread_mutex_lock(&g_btnimg_mu);
+                ret = g_sonic_pltf1_ps;
+                pthread_mutex_unlock(&g_btnimg_mu);
+            }
+            return ret;
         }
         if (im->is_shadow_btnimg == 2 ||
             (!im->is_shadow_btnimg && h4k == 0xbd01e817dfeb741fULL && btnimg_fnv1a64(tight, SONIC_BTNIMG_BYTES) == 0xdddc63fc61f63beaULL)) {
-            const uint8_t *ret_xb = NULL;
+            const uint8_t *ret = NULL;
             pthread_mutex_lock(&g_btnimg_mu);
             if (!g_sonic_pltf2_orig) {
                 g_sonic_pltf2_orig = malloc(SONIC_BTNIMG_BYTES);
                 if (g_sonic_pltf2_orig) memcpy(g_sonic_pltf2_orig, tight, SONIC_BTNIMG_BYTES);
             }
-            if (!g_sonic_pltf2_xbox && g_sonic_xbox_rows && g_sonic_pltf2_orig) sonic_build_pltf2_xbox_locked();
-            ret_xb = g_sonic_pltf2_xbox;
+            sonic_build_pltf2_variants_locked();
+            ret = style == 2 ? g_sonic_pltf2_ps : style == 1 ? g_sonic_pltf2_xbox : NULL;
             pthread_mutex_unlock(&g_btnimg_mu);
             if (!im->is_shadow_btnimg) {
                 im->is_shadow_btnimg = 2;
                 VKLOG("[input] matched Sonic Switch button atlas via %s (%ux%u fmt %#x)", via, w, h, im->nvn_format);
             }
             im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
-            return xbox ? ret_xb : NULL;
+            return ret;
         }
     }
     return NULL;
@@ -214,7 +268,7 @@ uint64_t nvn_dirty_now(void);
 
 // ---------------- formats ----------------
 enum { K_NONE, K_FLOAT, K_INT, K_SINT };
-typedef struct { uint16_t vk; uint8_t noalpha, rb, kind; } fent;   // vk: VkFormat (16 bits suffice for the core formats; ASTC / packed extras computed)
+typedef struct { VkFormat vk; uint8_t noalpha, rb, kind; } fent;
 #define F(v) {v, 0, 0, K_FLOAT}
 #define FX(v) {v, 1, 0, K_FLOAT}
 #define U(v) {v, 0, 0, K_INT}
@@ -289,33 +343,41 @@ static void bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32
 }
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) { bc_decode(f, src, pitch, w, h, z, dst); }
 static inline float bc_h2f(uint16_t h) {
-    uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31u, m = h & 1023u, f;
-    if (!e) {
-        if (!m) f = s;
-        else { e = 1; while (!(m & 1024u)) { m <<= 1; e--; } m &= 1023u; f = s | ((e + 112u) << 23) | (m << 13); }
-    } else if (e == 31u) {
-        f = s | 0x7f800000u | (m << 13);
-    } else {
-        f = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float r; memcpy(&r, &f, 4); return r;
+    _Float16 v;
+    memcpy(&v, &h, sizeof v);
+    return (float)v;
 }
 static inline uint16_t bc_f2h(float v) {
-    uint32_t f; memcpy(&f, &v, 4);
-    uint32_t s = (f >> 16) & 0x8000u;
-    if ((f & 0x7f800000u) == 0x7f800000u) return (uint16_t)s;
-    uint32_t m = f & 0x007fffffu; int e = (int)((f >> 23) & 0xffu) - 127 + 15;
-    if (e <= 0) {
-        if (e < -10) return (uint16_t)s;
-        m = (m | 0x00800000u) >> (1 - e);
-        return (uint16_t)(s | ((m + 0x00001000u) >> 13));
+    // Round to nearest even, including carries into the exponent at powers of two.
+    _Float16 half = (_Float16)(!isfinite(v) ? 0.0f : v > 65504.f ? 65504.f : v < -65504.f ? -65504.f : v);
+    uint16_t bits;
+    memcpy(&bits, &half, sizeof bits);
+    return bits;
+}
+// Work in linear light for sRGB colour channels. The narrowest sRGB step
+// exceeds 1/4096, so each bin can cross at most one rounding boundary.
+static pthread_once_t bc_srgb_once = PTHREAD_ONCE_INIT;
+static float bc_linear[256], bc_threshold[256];
+static uint8_t bc_encoded[4097];
+static float bc_linearize(float v) {
+    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+static void bc_init_srgb(void) {
+    for (unsigned i = 0; i < 256; i++) {
+        bc_linear[i] = bc_linearize(i / 255.f);
+        bc_threshold[i] = i == 255 ? 2.f : bc_linearize((i + 0.5f) / 255.f);
     }
-    if (e >= 31) return (uint16_t)(s | 0x7bffu);
-    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x00001000u) >> 13));
+    unsigned code = 0;
+    for (unsigned i = 0; i <= 4096; i++) {
+        while (i / 4096.f >= bc_threshold[code]) code++;
+        bc_encoded[i] = (uint8_t)code;
+    }
 }
 void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst) {
     uint32_t dw = sw > 1 ? sw >> 1 : 1, dh = sh > 1 ? sh >> 1 : 1;
     uint32_t dbpp = f->dbpp;
+    int srgb = dbpp == 4 && f->vk == VK_FORMAT_R8G8B8A8_SRGB;
+    if (srgb) pthread_once(&bc_srgb_once, bc_init_srgb);
     for (uint32_t y = 0; y < dh; y++) {
         uint32_t y0 = y * 2u < sh ? y * 2u : sh - 1u;
         uint32_t y1 = y0 + 1u < sh ? y0 + 1u : y0;
@@ -334,8 +396,15 @@ void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint
                 uint16_t *hd = (uint16_t *)dp;
                 for (int c = 0; c < 4; c++) {
                     float avg = 0.25f * (bc_h2f(h00[c]) + bc_h2f(h10[c]) + bc_h2f(h01[c]) + bc_h2f(h11[c]));
-                    hd[c] = bc_f2h(isfinite(avg) ? avg : 0.0f);
+                    hd[c] = bc_f2h(avg);
                 }
+            } else if (srgb) {
+                for (unsigned c = 0; c < 3; c++) {
+                    float avg = 0.25f * (bc_linear[p00[c]] + bc_linear[p10[c]] + bc_linear[p01[c]] + bc_linear[p11[c]]);
+                    unsigned code = bc_encoded[(unsigned)(avg * 4096.f)];
+                    dp[c] = (uint8_t)(code + (avg >= bc_threshold[code]));
+                }
+                dp[3] = (uint8_t)((p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2);
             } else {
                 for (uint32_t c = 0; c < dbpp; c++)
                     dp[c] = (uint8_t)(((uint32_t)p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
@@ -361,6 +430,18 @@ static int bc_half_eligible(const tex_t *t, const vkfmt_t *f) {
            f->vk == VK_FORMAT_R8_UNORM || f->vk == VK_FORMAT_R8G8_UNORM ||
            f->vk == VK_FORMAT_R16G16B16A16_SFLOAT;
 }
+// Each strip starts on a BC block row and a 2x2 filter boundary.
+// An odd last row is discarded by the original floor-sized filter.
+void vk_bc_decode_half(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *tmp, uint8_t *dst) {
+    size_t stride = (size_t)(w > 1 ? w >> 1 : 1) * f->dbpp;
+    for (uint32_t y = 0; y < h; ) {
+        uint32_t rows = h - y > VK_BC_STRIP_ROWS ? VK_BC_STRIP_ROWS : h - y;
+        if (rows == 1 && y) break;
+        bc_decode(f, src + (size_t)(y / 4) * pitch, pitch, w, rows, 1, tmp);
+        vk_bc_downsample_2x(f, tmp, w, rows, dst + (y / 2) * stride);
+        y += rows;
+    }
+}
 static pthread_mutex_t g_fmt_mu = PTHREAD_MUTEX_INITIALIZER;
 const vkfmt_t *vk_fmt(int f) {
     if (f <= 0 || f >= 0x9D) return NULL;
@@ -369,10 +450,10 @@ const vkfmt_t *vk_fmt(int f) {
     if (!g_fmt_done[f]) {
         vkfmt_t *o = &g_fmt[f]; memset(o, 0, sizeof *o);
         fent e = FT[f];
-        if (f >= 0x79 && f <= 0x94) { int k = (f - 0x79) % 14; e = (fent){(uint16_t)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * k + (f >= 0x87)), 0, 0, K_FLOAT}; }
+        if (f >= 0x79 && f <= 0x94) { int k = (f - 0x79) % 14; e = (fent){(VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * k + (f >= 0x87)), 0, 0, K_FLOAT}; }
         if (e.vk) {
             int bw, bh; o->bpb = (uint8_t)nvn_fmt_bpb(f, &bw, &bh); o->bw = (uint8_t)bw; o->bh = (uint8_t)bh;
-            o->vk = (VkFormat)(e.vk == (uint16_t)VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR ? VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR : e.vk);
+            o->vk = e.vk;
             if (f == 0x33) {   // DEPTH24: X8_D24 where the device renders to it, else D32
                 VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &fp);
                 if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) o->vk = VK_FORMAT_D32_SFLOAT;
@@ -655,15 +736,14 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     } else if (im->bc_half) {
         uint32_t sw = t->d.width ? (uint32_t)t->d.width : 1, sh = t->d.height ? (uint32_t)t->d.height : 1;
         uint32_t bx = (sw + bw - 1) / bw, by = (sh + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by;
-        size_t full_bytes = (size_t)sw * sh * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
+        size_t strip_bytes = (size_t)sw * (sh < VK_BC_STRIP_ROWS ? sh : VK_BC_STRIP_ROWS) * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
         for (unsigned ly = 0; ly < im->layers; ly++) {
-            uint8_t *blocks = malloc(slab), *full = malloc(full_bytes);
+            uint8_t *blocks = malloc(slab), *full = malloc(strip_bytes);
             if (!blocks || !full) { free(blocks); free(full); free(copy); return; }
             if (nvn_deswizzle(&t->d, 0, ly, mem, blocks, pitch)) { free(blocks); free(full); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
             maybe_swap_shadow_btnimg(im, t, 0, ly, slab, blocks);
-            bc_decode(f, blocks, pitch, sw, sh, 1, full); free(blocks);
             VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch(half_bytes, 16, &sb, &so);
-            vk_bc_downsample_2x(f, full, sw, sh, dst); free(full);
+            vk_bc_decode_half(f, blocks, pitch, sw, sh, full, dst); free(blocks); free(full);
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, ly, 1}, {0, 0, 0}, {im->w, im->h, 1}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
@@ -693,17 +773,23 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
 
 static void btnimg_refresh_upload(vkimg_t *im, const vkfmt_t *f) {
     if (!im || !f || !im->is_shadow_btnimg) return;
-    int xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+    int style = current_pad_style();
     uint32_t sw = 0, sh = 0; size_t pitch = 0, bytes = 0;
     const uint8_t *src = NULL;
     if (im->is_shadow_btnimg == 1) {
         sw = 768; sh = 640; pitch = 3072u; bytes = SHADOW_BTNIMG_BYTES;
-        if (xbox) src = shadow_xbox_btnimg_bc7();
+        if (style == 2) src = shadow_ps_btnimg_bc7();
+        else if (style == 1) src = shadow_xbox_btnimg_bc7();
         else { pthread_mutex_lock(&g_btnimg_mu); src = g_shadow_btnimg_orig; pthread_mutex_unlock(&g_btnimg_mu); }
     } else if (im->is_shadow_btnimg == 2) {
         sw = 1344; sh = 576; pitch = SONIC_PLT_PITCH; bytes = SONIC_BTNIMG_BYTES;
         pthread_mutex_lock(&g_btnimg_mu);
-        src = xbox ? g_sonic_pltf2_xbox : g_sonic_pltf2_orig;
+        src = style == 2 ? g_sonic_pltf2_ps : style == 1 ? g_sonic_pltf2_xbox : g_sonic_pltf2_orig;
+        pthread_mutex_unlock(&g_btnimg_mu);
+    } else if (im->is_shadow_btnimg == 3) {
+        sw = 1344; sh = 576; pitch = SONIC_PLT_PITCH; bytes = SONIC_BTNIMG_BYTES;
+        pthread_mutex_lock(&g_btnimg_mu);
+        src = (style == 2) ? g_sonic_pltf1_ps : g_sonic_pltf1_orig;
         pthread_mutex_unlock(&g_btnimg_mu);
     }
     if (!src) return;
@@ -712,12 +798,11 @@ static void btnimg_refresh_upload(vkimg_t *im, const vkfmt_t *f) {
     VkBuffer sb; VkDeviceSize so;
     uint32_t cw = sw, ch = sh;
     if (f->dec && im->bc_half) {
-        size_t full_bytes = (size_t)sw * sh * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
-        uint8_t *full = malloc(full_bytes);
+        size_t strip_bytes = (size_t)sw * (sh < VK_BC_STRIP_ROWS ? sh : VK_BC_STRIP_ROWS) * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
+        uint8_t *full = malloc(strip_bytes);
         if (!full) return;
-        bc_decode(f, src, pitch, sw, sh, 1, full);
         uint8_t *dst = vk_scratch(half_bytes, 16, &sb, &so);
-        vk_bc_downsample_2x(f, full, sw, sh, dst);
+        vk_bc_decode_half(f, src, pitch, sw, sh, full, dst);
         free(full);
         cw = im->w; ch = im->h;
     } else if (f->dec) {
@@ -736,8 +821,8 @@ static int cpu_content_tex(const tex_t *t, const vkfmt_t *f);
 static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
 static void vk_tex_view_drop_all(vkimg_t *im);
 // Images over the same memory with different descriptions (the storage key differs) are separate Vulkan images: on the Switch a texture sees what another
-// one over its memory rendered, here it does not. They are linked both ways at creation (up to 8 each), and a sampled image older than an overlapping
-// image's last rendering is logged ([alias] stale read), to find what a game reinterprets
+// one over its memory rendered, here it does not. They are linked both ways at creation (up to 8 each). The diagnostic below tracks attachment-view requests,
+// not confirmed draws or clears; it flags candidate aliases for investigation, not proof that the guest memory was written.
 static uint64_t g_wseq;
 static void alias_link(vkimg_t *im) {
     for (uint32_t i = 0; i < g_by_key.cap; i++) {
@@ -753,7 +838,7 @@ static void alias_check(vkimg_t *im) {   // im is about to be sampled
     for (int i = 0; i < im->novl; i++) {
         vkimg_t *o = im->ovl[i]; if (o->wseq <= im->wseq || o->wseq <= im->rseen) continue;
         im->rseen = o->wseq;
-        static int n; if (n++ < 200) VKLOG("[alias] stale read: %ux%u fmt %#x levels %u at %+lld..%+lld sampled, but %ux%u fmt %#x levels %u at %+lld..%+lld rendered over its memory later",
+        static int n; if (n++ < 200) VKLOG("[alias] candidate stale read: %ux%u fmt %#x levels %u at %+lld..%+lld sampled after attachment-view request for overlapping %ux%u fmt %#x levels %u at %+lld..%+lld",
             im->w, im->h, im->nvn_format, im->levels, (long long)im->off, (long long)(im->off + im->size), o->w, o->h, o->nvn_format, o->levels, (long long)o->off, (long long)(o->off + o->size));
     }
 }
@@ -844,8 +929,8 @@ typedef struct { uint64_t used; akey k; } evict_ent;
 static int evict_ent_cmp(const void *a, const void *b) { uint64_t x = ((const evict_ent *)a)->used, y = ((const evict_ent *)b)->used; return x < y ? -1 : x > y; }
 void vk_tex_sweep(void) {
     uint64_t ram_mb = vk_sys_ram_mb();
-    uint64_t sweep_mod = ram_mb <= 4608ull ? 60ull : ram_mb <= 6656ull ? 120ull : 300ull;
-    int tight_gpu = (vk_is_mali() || vk_is_adreno6xx() || vk_is_xclipse()) && ram_mb > 4608ull && ram_mb <= 6656ull;
+    uint64_t sweep_mod = ram_mb <= 4608ull ? 30ull : ram_mb <= 6656ull ? 120ull : 300ull;
+    int tight_gpu = (vk_is_mali() || vk_is_adreno6xx() || vk_is_adreno7xx() || vk_is_xclipse()) && ram_mb > 4608ull && ram_mb <= 6656ull;
     int ram8g = ram_mb > 6656ull && ram_mb <= 9216ull;
     if (tight_gpu) sweep_mod = 90ull;
     else if (ram8g) sweep_mod = 120ull;
@@ -875,9 +960,10 @@ void vk_tex_sweep(void) {
         }
     }
     uint64_t cold_ev = 0, cold_bytes = 0;
-    uint64_t trig_bytes = ram_mb <= 4608ull ? (192ull << 20) : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
-    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (128ull << 20) : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
-    uint64_t cold_idle  = ram_mb <= 4608ull ? 180ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
+    uint64_t trig_bytes = ram_mb <= 4608ull ? (144ull << 20) : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
+    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
+    uint64_t cold_idle  = ram_mb <= 4608ull ? 90ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
+    uint64_t ev_cap     = ram_mb <= 4608ull ? 512ull : 256ull;
     if (g_img_bytes > trig_bytes) {
         evict_ent *ev = NULL; size_t nev = 0, ecap = 0;
         for (uint32_t i = 0; i < g_by_key.cap; i++) {
@@ -890,7 +976,7 @@ void vk_tex_sweep(void) {
         }
         if (nev) {
             qsort(ev, nev, sizeof *ev, evict_ent_cmp);
-            for (size_t i = 0; i < nev && g_img_bytes > tgt_bytes && cold_ev < 256; i++) {
+            for (size_t i = 0; i < nev && g_img_bytes > tgt_bytes && cold_ev < ev_cap; i++) {
                 vkimg_t *o = nvn_hm_get(&g_by_key, &ev[i].k);
                 if (!o || !o->packaged || o->gpu_w || o->wseq || o->novl) continue;
                 uint64_t sz = o->gpu_bytes ? o->gpu_bytes : (o->size > 0 ? (uint64_t)o->size : 0);
@@ -945,16 +1031,25 @@ static int linear_storage(const tex_t *t) { return t->pool && (t->d.flags & (NVN
 extern uint64_t g_up_gen;
 static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // 1 = the image holds its storage as of this upload buffer
     if (!linear_storage(t) || im->levels != 1 || im->d != 1 || im->layers != 1 || f->bw > 1 || f->bh > 1 || !f->bpb || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
-    size_t stride = t->d.stride ? t->d.stride : (size_t)im->w * f->bpb; VkBuffer b; VkDeviceSize o;
-    if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)stride * (im->h - 1) + (uint64_t)im->w * f->bpb, &b, &o) || o % f->bpb) return 0;
+    size_t stride = t->d.stride ? t->d.stride : (size_t)im->w * f->bpb; VkBuffer b; VkDeviceSize o; vkpool_t *p = NULL;
+    uint64_t addr = (uint64_t)(uintptr_t)t->mem, len = stride * (im->h - 1) + (uint64_t)im->w * f->bpb;
+    if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_pool_at(addr, 1, &b, &o, &p) || !p || o % f->bpb || p->hi <= addr) return 0;
+    int split = len > p->hi - addr;
+    if (split && len > (8ull << 20)) return 0;   // never allocate a large temporary just to join pool chunks
     // the GPU wrote it (a clear, a copy, a storage write): it holds that until the CPU writes its storage again, which its pages, set read-only, tell
-    size_t len = stride * (im->h - 1) + (size_t)im->w * f->bpb;
     if (im->gpu_w && !im->lin_mem) { nvn_dirty_protect(t->mem, len); im->lin_stamp = nvn_dirty_now(); im->lin_span = nvn_dirty_span(t->mem, len); im->lin_mem = t->mem; im->lin_len = len; return 1; }
     if (im->gpu_w) { if (!nvn_dirty_since_span(im->lin_span, t->mem, len, im->lin_stamp)) return 1; nvn_dirty_release(im->lin_mem, im->lin_len); im->lin_mem = NULL; im->gpu_w = 0; im->lin_gen = 0; }
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->lin_gen == g_up_gen) return 1;
-    im->lin_gen = g_up_gen;
-    vk_barrier_transfer_before(cb);   // after the reads of earlier submissions
+    uint64_t old_gen = im->lin_gen; im->lin_gen = g_up_gen;
+    if (split) {
+        vk_scratch(len, 16, &b, &o);
+        vk_barrier_transfer_before(cb);   // gather the game's range from its independent pool buffers
+        if (!vk_buf_copy_chunks(cb, addr, len, b, o, 0)) { im->lin_gen = old_gen; return 0; }
+        vk_barrier_transfer_after(cb);
+        vk_barrier_transfer_before(cb);
+        { static int n; if (n++ < 4) VKLOG("linear texture %ux%u crosses a pool chunk; gathered through scratch", im->w, im->h); }
+    } else vk_barrier_transfer_before(cb);   // after the reads of earlier submissions
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     VkBufferImageCopy r = {o, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
     vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
@@ -988,21 +1083,25 @@ static int cpu_content_tex(const tex_t *t, const vkfmt_t *f) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_STORAGE_FIRST_USE"); on = !e || atoi(e) != 0; }
     if (!on || !t->pool || t->has_layout || t->d.samples > 1) return 0;
     if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return 0;
+    // On devices without BC support, vk_fmt replaces the host format with RGBA and clears
+    // `compressed`; `dec` still identifies the guest storage as BC. Keep first-use decisions
+    // based on the guest format, not the host's decoded upload representation.
+    int source_compressed = f->compressed || f->dec;
     // COMPRESSIBLE leaves out what the GPU may render into, which a block-compressed format never is: there the flag says nothing about who wrote the storage. With the
     // profile's tex_cpu_uncached it does not leave such a texture out: Cardfight!! Vanguard Dear Days 2 sets the flag on every texture and copies its BC7 font arrays
     // (1024x1024, 4 to 18 layers) into CPU-uncached pools with no flush; left out, they were images of zeros and no text was drawn anywhere
     static int tex2d = -1; if (tex2d < 0) { const char *e = getenv("DM_NVN_CPU_TEX2D_FIRST_USE"); tex2d = e && atoi(e) != 0; }
     int is_cube = (t->d.target == NVN_TEXTURE_TARGET_CUBEMAP || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY);
-    int allow_comp = DM_GAME_TEX_CPU_UNCACHED && (f->compressed || is_cube || t->d.target == NVN_TEXTURE_TARGET_3D || tex2d);
+    int allow_comp = DM_GAME_TEX_CPU_UNCACHED && (source_compressed || is_cube || t->d.target == NVN_TEXTURE_TARGET_3D || tex2d);
     if (t->d.flags & ((allow_comp ? 0 : NVN_TEXTURE_FLAGS_COMPRESSIBLE) | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
     // IMAGE (a render target or storage image) does not exclude a compressed texture: BC and ASTC are neither, so its bytes at first use are the CPU's.
-    if (!f->compressed && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) return 0;
+    if (!source_compressed && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) return 0;
     // CPU-filled 2D tables need the same first upload as compressed/3D textures. NieR's
     // 256x16 RGBA8 LUT had 16,384 nonzero storage bytes but an all-black GPU image; its
     // final colour pass consequently erased an otherwise correct title image.
     // Off unless the profile sets DM_NVN_CPU_TEX2D_FIRST_USE=1: the alias walk and a wrong upload over render-target content stay out of other games.
-    if (!f->compressed && t->d.target != 2 && !is_cube && !tex2d) return 0;
-    if (!f->compressed && t->d.target != 2 &&
+    if (!source_compressed && t->d.target != 2 && !is_cube && !tex2d) return 0;
+    if (!source_compressed && t->d.target != 2 &&
         (f->depth || f->stencil || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
          (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) || cpu_storage_gpu_written(t))) return 0;
     if (!mem_any(t->mem, t->L.size)) return 0;
@@ -1110,9 +1209,15 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     if (!as_attachment) { void vk_texdump_note(vkimg_t *im); vk_texdump_note(im); }
     const vkfmt_t *f = vk_fmt(vw && vw->set_format ? vw->format : t->d.format); if (!f) f = vk_fmt(t->d.format);
     uint32_t lv0 = vw && vw->set_levels ? vw->base_level : 0;
-    if (im->bc_half && im->orig_levels > 1 && vw && vw->set_levels && lv0 > 0) lv0--;
-    uint32_t nlv = vw && vw->set_levels ? vw->nlevels : (lv0 < im->levels ? im->levels - lv0 : 1);
-    if (lv0 >= im->levels) lv0 = im->levels - 1; if (!nlv || lv0 + nlv > im->levels) nlv = im->levels - lv0;
+    uint32_t nlv = vw && vw->set_levels ? vw->nlevels : 0;
+    // Guest levels 0 and 1 share physical level 0. Remap both ends of a
+    // partial view so it cannot sample one smaller mip beyond its range.
+    if (im->bc_half && im->orig_levels > 1) {
+        if (lv0) lv0--;
+        else if (nlv > 1) nlv--;
+    }
+    if (lv0 >= im->levels) lv0 = im->levels - 1;
+    if (!nlv || nlv > im->levels - lv0) nlv = im->levels - lv0;
     // a 3D image drawn into: the view's layers are depth slices of its level (the image is 2D-array compatible). Xenoblade Chronicles 3 renders its 16x16x16 colour grading
     // LUT one slice per pass through 2D views at layers 0-15; clamped to the image's one layer, every slice went to slice 0, and the graded title sky came out flat blue
     uint32_t nlay = as_attachment && im->vtype == VK_IMAGE_VIEW_TYPE_3D ? (im->d >> lv0 ? im->d >> lv0 : 1) : im->layers;
@@ -1293,17 +1398,8 @@ static VkSampler make_sampler_ex(const samp_par *p, int unclamped) {
         ci.maxLod = 0.0f;
         ci.anisotropyEnable = VK_FALSE;
         ci.maxAnisotropy = 1.0f;
-    } else if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull) {
-        if (dm_program_index() == 1 && !p->cmp_mode && !p->reduction && p->minf >= 2 && ci.maxLod >= 2.0f) {
-            int q = __atomic_load_n(&g_vk_tex_quality, __ATOMIC_RELAXED);
-            if (q == 0) {
-                ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                ci.mipLodBias = fminf(fminf(15.99f, bias_limit), ci.mipLodBias + 1.5f);
-            } else if (q == 1) {
-                ci.mipLodBias = fminf(fminf(15.99f, bias_limit), ci.mipLodBias + 0.5f);
-            }
-        }
-        // Disable anisotropic filtering on Sonic X Shadow Generations to cut TMU bandwidth and GPU heat.
+    } else if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull && dm_program_index() == 0) {
+        // Preserve the established Shadow policy for its non-repeating views.
         ci.anisotropyEnable = VK_FALSE;
         ci.maxAnisotropy = 1.0f;
     }
@@ -1518,7 +1614,15 @@ VkBufferView vk_tbuf_view(const tex_t *t, int storage) {
         VkDeviceSize eu = V.tbuf_align_uniform ? V.tbuf_align_uniform : al;
         VkDeviceSize es = V.tbuf_align_storage ? V.tbuf_align_storage : al;
         VkDeviceSize sa = al; if (eu > sa) sa = eu; if (es > sa) sa = es;   // scratch copies satisfy both rules too
-        int in = f && t->mem && vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)t->d.width * f->bpb, &b, &off);
+        uint64_t addr = (uint64_t)(uintptr_t)t->mem;
+        VkDeviceSize n = f && f->bpb ? (VkDeviceSize)t->d.width * f->bpb : 0;
+        vkpool_t *pl = NULL;
+        int in = n && t->mem && vk_buf_pool_at(addr, 1, &b, &off, &pl) && pl && pl->hi > addr && n <= pl->hi - addr;
+        // A guest NVN pool can be split into several Vulkan buffers (ZC_CHUNK). A texel-buffer
+        // view cannot span those buffers, although the full range is still inside the guest pool.
+        // Keep that distinction so read-only views can use the same CPU snapshot fallback as a
+        // misaligned direct view, instead of treating valid pool memory as an unbound texture.
+        int in_pool = in || (n && t->mem && mtl_addr(addr, n, NULL, NULL));
         if (in && f->bpb) {
             VkDeviceSize need_u = V.tbuf_single_uniform && f->bpb < eu ? f->bpb : eu;
             VkDeviceSize need_s = V.tbuf_single_storage && f->bpb < es ? f->bpb : es;
@@ -1536,17 +1640,20 @@ VkBufferView vk_tbuf_view(const tex_t *t, int storage) {
                 }
             }
         }
-        if (!v && in && !storage) {
+        if (!v && in_pool && !storage) {
             // The bind is already inside a render pass (prepare_draw begins it before stage_set): record no copy there, as Vulkan forbids it. The CPU copy the host used
-            // before the direct views is what is left for a driver that does not allow this offset.
-            VkDeviceSize n = (VkDeviceSize)t->d.width * f->bpb, so; VkBuffer sb; void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);
-            uint8_t *p = vk_scratch(n, sa, &sb, &so); vk_ubd_read((uint64_t)(uintptr_t)t->mem, n, p);
+            // before direct views is also the only single-buffer representation of a range split
+            // across Vulkan chunks. GPU writes earlier in this submission are not visible here.
+            VkDeviceSize so; VkBuffer sb; void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);
+            uint8_t *p = vk_scratch(n, sa, &sb, &so); vk_ubd_read(addr, n, p);
             VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, sb, f->vk, so, n};
             if (vkCreateBufferView(V.dev, &ci, NULL, &v)) v = VK_NULL_HANDLE; else vk_defer_free_bview(v);
-            static unsigned nc; if (nc++ < 4) VKLOG("buffer texture at a misaligned offset (%llu, not a multiple of %llu; format %#x, %u elements): read from a copy", (unsigned long long)off, (unsigned long long)sa, t->d.format, t->d.width);
+            static unsigned nc; if (nc++ < 4) VKLOG("buffer texture (%#x, %u elements): read from a CPU copy (%s)", t->d.format, t->d.width,
+                                                       in ? "direct Vulkan view unavailable" : "range crosses Vulkan pool chunks");
             pthread_mutex_unlock(&g_tbuf_mu); return v;   // (not cached: a copy of this bind's bytes)
-        } else if (!v && in) VKRED_ONCE(16, "storage buffer texture at a misaligned offset: %llu, not a multiple of %llu (format %#x, %u elements): zeros", (unsigned long long)off, (unsigned long long)sa, t->d.format, t->d.width);
-        else if (!in) VKRED_ONCE(16, "buffer texture not in a pool (format %#x, %u elements)", t->d.format, t->d.width);
+        } else if (!v && in_pool && storage && !in) VKRED_ONCE(16, "storage buffer texture spans Vulkan pool chunks (format %#x, %u elements): no single Vulkan buffer view", t->d.format, t->d.width);
+        else if (!v && in_pool) VKRED_ONCE(16, "storage buffer texture at an unusable offset: %llu, required alignment %llu (format %#x, %u elements): zeros", (unsigned long long)off, (unsigned long long)sa, t->d.format, t->d.width);
+        else if (!v) VKRED_ONCE(16, "buffer texture not in a pool (format %#x, %u elements)", t->d.format, t->d.width);
     }
     pthread_mutex_unlock(&g_tbuf_mu);
     return v;
@@ -1564,9 +1671,17 @@ static void ds_texels(int nvn_format, VkFormat host, const uint8_t *dep, const u
         switch (nvn_format) {
         case 0x31: out[i] = st; break;   // STENCIL8
         case 0x32: memcpy(out + 2 * i, &d, 2); break;   // DEPTH16
-        case 0x33: if (host == VK_FORMAT_D32_SFLOAT) { float x; memcpy(&x, &d, 4); d = x <= 0 || x != x ? 0 : x >= 1 ? 0xffffffu : (uint32_t)(x * 16777215.0f + 0.5f); }   // DEPTH24
-                   d &= 0xffffffu; memcpy(out + 4 * i, &d, 4); break;
-        case 0x35: d = (d & 0xffffffu) | (uint32_t)st << 24; memcpy(out + 4 * i, &d, 4); break;   // DEPTH24_STENCIL8
+        case 0x33:   // DEPTH24
+        case 0x35:   // DEPTH24_STENCIL8
+            // A D32 fallback stores a float, including when stencil is present.
+            if (host == VK_FORMAT_D32_SFLOAT || host == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+                float x; memcpy(&x, &d, 4);
+                d = !(x > 0) ? 0 : x >= 1 ? 0xffffffu : (uint32_t)((double)x * 16777215.0 + 0.5);
+            }
+            d &= 0xffffffu;
+            if (nvn_format == 0x35) d |= (uint32_t)st << 24;
+            memcpy(out + 4 * i, &d, 4);
+            break;
         case 0x36: memcpy(out + 8 * i, &d, 4); out[8 * i + 4] = st; memset(out + 8 * i + 5, 0, 3); break;   // DEPTH32F_STENCIL8
         default: memcpy(out + 4 * i, &d, 4); break;   // DEPTH32F
         }

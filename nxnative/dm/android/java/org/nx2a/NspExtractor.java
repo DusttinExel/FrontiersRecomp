@@ -18,5 +18,18 @@ public final class NspExtractor {
             String outDir,
             Progress callback);
 
+    public static native String nativeExtractDlc(
+            int nspFd,
+            byte[] keysBytes,
+            String outDir,
+            Progress callback);
+
+    public static native String nativeExtractUpdate(
+            int baseFd,
+            int updateFd,
+            byte[] keysBytes,
+            String outDir,
+            Progress callback);
+
     private NspExtractor() {}
 }

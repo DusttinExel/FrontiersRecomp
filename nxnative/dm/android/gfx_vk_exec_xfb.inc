@@ -362,24 +362,39 @@ static void draw_idx(const p_draw_idx *d) {
     VkIndexType it = d->itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : d->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     uint32_t isz = d->itype == 0 ? 1 : d->itype == 1 ? 2 : 4;
     VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize io = 0; int u8_widened = 0;
-    if (d->itype == 0 && !V.has_u8 && !d->ind && prim != 7 && d->count > 0 && (uint32_t)d->count <= (16u << 20)) {
-        if (vk_pool_of(d->ibuf, 1)) {
-            uint32_t cnt = (uint32_t)d->count;
-            uint8_t *src8 = malloc(cnt);
-            uint16_t *dst16 = src8 ? vk_scratch((VkDeviceSize)cnt * 2, 4, &ib, &io) : NULL;
-            if (src8 && dst16) {
-                vk_ubd_read(d->ibuf, cnt, src8);
-                for (uint32_t i = 0; i < cnt; i++) dst16[i] = src8[i];
-                it = VK_INDEX_TYPE_UINT16; isz = 2; u8_widened = 1;
-                { static int logged; if (!logged++) VKLOG("uint8 index draw widened to uint16 (%u indices)", cnt); }
-            }
-            free(src8);
+    if (d->itype == 0 && !V.has_u8 && (d->ind || prim != 7)) {
+        uint32_t cnt = (uint32_t)d->count;
+        if (d->ind || !cnt || cnt > (16u << 20) || !mtl_addr(d->ibuf, cnt, NULL, NULL)) {
+            VKRED_ONCE(185, "cannot widen indirect or invalid uint8 index range on this GPU");
+            return;
         }
+        VkPrimitiveTopology topology = topo(prim);
+        int restart = S.prim_restart && (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN);
+        uint16_t *dst16 = vk_scratch((VkDeviceSize)cnt * 2, 4, &ib, &io);
+        if (!dst16) return;
+        // Read from cached CPU memory, write the mapped GPU range sequentially.
+        uint8_t src8[4096];
+        for (uint32_t at = 0; at < cnt; ) {
+            uint32_t n = cnt - at < sizeof src8 ? cnt - at : sizeof src8;
+            vk_ubd_read(d->ibuf + at, n, src8);
+            for (uint32_t i = 0; i < n; i++)
+                dst16[at + i] = restart && src8[i] == UINT8_MAX ? UINT16_MAX : src8[i];
+            at += n;
+        }
+        it = VK_INDEX_TYPE_UINT16; u8_widened = 1;
+        { static int logged; if (!logged++) VKLOG("uint8 index draw widened to uint16 (%u indices)", cnt); }
     }
     if (!u8_widened) {
         vkpool_t *ip = NULL;
         if (!vk_buf_pool_at(d->ibuf, 1, &ib, &io, &ip)) { VKRED_ONCE(56, "index buffer outside the memory pools"); return; }
-        if (!d->ind && ip) { uint64_t in = (uint64_t)d->count * isz; if (d->ibuf + in > ip->hi && ip->hi < ip->end) vk_cross(3, d->ibuf, in, ip); }
+        if (!d->ind && ip) {
+            uint64_t in = (uint64_t)d->count * isz;
+            if (d->ibuf + in > ip->hi && ip->hi < ip->end) {
+                vk_cross(3, d->ibuf, in, ip);
+                cross_chunk_stage(d->ibuf, in, &ib, &io);
+            }
+        }
     }
     if (g_ubolog_key && S.sh[0] && S.sh[0]->key == g_ubolog_key && g_ubolog_n > 0) {   // DM_VK_UBO_LOG: the index data the draw reads (CPU view at replay)
         const uint8_t *ix = (const uint8_t *)(uintptr_t)d->ibuf; uint64_t h = 1469598103934665603ull; uint32_t mn = ~0u, mx = 0;
@@ -404,7 +419,7 @@ static void draw_idx(const p_draw_idx *d) {
         else if (!(dbg_draw() & 1) && g_ok) { if (mcb) vkCmdDrawIndexedIndirectCount(cb, b, o, mcb, mco, (uint32_t)d->mdi_max, (uint32_t)d->mdi_stride); else vkCmdDrawIndexedIndirect(cb, b, o, 1, 20); } return; }
     if (prim == 7) { VkBuffer b; VkDeviceSize o; int n = quad_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, &b, &o); if (!n) return;
         bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
-    if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
+    if (io % (u8_widened ? 2 : isz)) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
     bc_index(cb, ib, io, it);
     if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst, xf); }
 }
@@ -420,7 +435,10 @@ static VkPipeline compute_build(vkshader_t *cs, uint64_t um, uint64_t im) {   //
     if (!sg_pin) sg_pin = vk_sg_pin(VK_SHADER_STAGE_COMPUTE_BIT, cs->local);
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, sg_pin, 0, VK_SHADER_STAGE_COMPUTE_BIT, vk_shader_module(cs, um, im, alt && !um && !im ? 1u << 31 : 0, 0, 0), "main", NULL}, vk_pipeline_layout(dsl, 1), VK_NULL_HANDLE, -1};   // (pNext: DM_VK_SUBGROUP_PIN)
     if (bs >= 0) g_build[bs].phase = 2;
-    VkResult r = vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &p); build_end(bs);
+    vk_pipeline_cache_pipeline_begin();
+    VkResult r = vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &p);
+    vk_pipeline_cache_pipeline_end();
+    build_end(bs);
     vk_pipeline_cache_changed();
     if (r) { LOG("[RED] [vk] compute pipeline failed: %016llx", (unsigned long long)cs->key); p = (VkPipeline)1; }
     return p;
@@ -444,7 +462,7 @@ static void *compute_warm(void *arg) {
         int vk_shader_keys(uint32_t stage, uint64_t *out, int max); n = vk_shader_keys(5, keys, 4096);
         // A bundle with many compute shaders is left to the replay: Monster Hunter Rise's (4096 or more) held ~550 MB more from the title on, and a Retroid Pocket 5
         // (Adreno 650, 8 GB) ran out of GPU memory loading the first area (vkAllocateMemory -2 at a 4 MB pool). DM_VK_COMPUTE_WARM_MAX (start-up, default 256): the most made ahead
-        int def_cap = (vk_sys_ram_mb() <= 6656ull || vk_is_mali() || vk_is_adreno6xx()) ? 64 : 256;
+        int def_cap = (vk_sys_ram_mb() <= 6656ull || vk_is_mali() || vk_is_adreno6xx() || vk_is_adreno7xx()) ? 64 : 256;
         const char *e = getenv("DM_VK_COMPUTE_WARM_MAX"); int cap = e ? atoi(e) : def_cap;
         if (n > cap) { VKLOG("compute pipelines made ahead: none, the bundle has %d%s compute shaders (more than %d, DM_VK_COMPUTE_WARM_MAX)", n, n == 4096 ? " or more" : "", cap); return NULL; }
     }

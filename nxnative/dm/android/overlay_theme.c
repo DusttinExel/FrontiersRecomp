@@ -106,8 +106,17 @@ static int ctl_index(const char *name) {   // theme.tsv's name of a control (ove
 }
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static ov_theme g_th[2][2][2][2];
-static int g_tried[2][2][2][2];
+static ov_theme g_th[3][2][2][2];
+static int g_tried[3][2][2][2];
+
+extern __attribute__((weak)) int dm_overlay_pad_style(void);
+static int active_pad_style(void) {
+    if (dm_overlay_pad_style) {
+        int s = dm_overlay_pad_style();
+        if (s >= 0 && s <= 2) return s;
+    }
+    return (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+}
 
 __attribute__((weak)) int dm_overlay_scheme(void) { return 0; }
 
@@ -174,8 +183,8 @@ static int active_game_is_sonic(void) {
 int dm_overlay_theme_key(void) {
     int sonic = active_game_is_sonic();
     int classic = get_active_scheme(sonic);
-    int xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
-    return (xbox << 2) | (sonic << 1) | classic;
+    int style = active_pad_style();
+    return (style << 2) | (sonic << 1) | classic;
 }
 
 const ov_theme *dm_overlay_theme(int layout) {
@@ -184,14 +193,14 @@ const ov_theme *dm_overlay_theme(int layout) {
 
     int is_sonic = active_game_is_sonic();
     int is_classic = get_active_scheme(is_sonic);
-    int is_xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+    int style = active_pad_style();
     const char *game_str = is_sonic ? "sonic" : "shadow";
     const char *scheme_str = is_classic ? "classic" : "standard";
 
     pthread_mutex_lock(&g_mu);
-    ov_theme *t = &g_th[is_xbox][is_sonic][is_classic][layout];
-    if (!g_tried[is_xbox][is_sonic][is_classic][layout]) {
-        g_tried[is_xbox][is_sonic][is_classic][layout] = 1;
+    ov_theme *t = &g_th[style][is_sonic][is_classic][layout];
+    if (!g_tried[style][is_sonic][is_classic][layout]) {
+        g_tried[style][is_sonic][is_classic][layout] = 1;
         size_t n = 0;
         char tsv_name[128];
         snprintf(tsv_name, sizeof tsv_name, "overlay/%s_%s_theme.tsv", game_str, scheme_str);
@@ -220,8 +229,11 @@ const ov_theme *dm_overlay_theme(int layout) {
                 char nm[128];
                 size_t pn = 0;
                 uint8_t *pf = NULL;
-                // Try scheme-specific layout image first (and Xbox badge variant when selected):
-                if (is_xbox) {
+                // Try scheme-specific layout image first (and PlayStation/Xbox badge variant when selected):
+                if (style == 2) {
+                    snprintf(nm, sizeof nm, "overlay/%s_%s_ps_%s", game_str, scheme_str, png);
+                    pf = asset(nm, &pn);
+                } else if (style == 1) {
                     snprintf(nm, sizeof nm, "overlay/%s_%s_xbox_%s", game_str, scheme_str, png);
                     pf = asset(nm, &pn);
                 }
@@ -262,7 +274,8 @@ const ov_theme *dm_overlay_theme(int layout) {
         } else {
             t->layout = layout;
             LOG("[overlay] gamepad theme (%s %s%s), %s layout: %d sprites, atlas %dx%d",
-                is_sonic ? "Sonic" : "Shadow", is_classic ? "Classic" : "Standard", is_xbox ? " Xbox" : "", LAYOUT[layout], t->n, t->w, t->h);
+                is_sonic ? "Sonic" : "Shadow", is_classic ? "Classic" : "Standard",
+                style == 2 ? " PlayStation" : style == 1 ? " Xbox" : "", LAYOUT[layout], t->n, t->w, t->h);
         }
     }
     pthread_mutex_unlock(&g_mu);
@@ -272,7 +285,7 @@ const ov_theme *dm_overlay_theme(int layout) {
 void dm_overlay_theme_reload(const ov_theme *t) {
     if (!t) return;
     pthread_mutex_lock(&g_mu);
-    for (int x = 0; x < 2; x++) for (int s = 0; s < 2; s++) for (int c = 0; c < 2; c++) for (int i = 0; i < 2; i++) {
+    for (int x = 0; x < 3; x++) for (int s = 0; s < 2; s++) for (int c = 0; c < 2; c++) for (int i = 0; i < 2; i++) {
         if (t == &g_th[x][s][c][i]) {
             free(g_th[x][s][c][i].px); free(g_th[x][s][c][i].sp);
             memset(&g_th[x][s][c][i], 0, sizeof(ov_theme)); g_tried[x][s][c][i] = 0;
@@ -283,7 +296,7 @@ void dm_overlay_theme_reload(const ov_theme *t) {
 
 void dm_overlay_theme_done(const ov_theme *t) {
     pthread_mutex_lock(&g_mu);
-    for (int x = 0; x < 2; x++) {
+    for (int x = 0; x < 3; x++) {
         for (int s = 0; s < 2; s++) {
             for (int c = 0; c < 2; c++) {
                 for (int i = 0; i < 2; i++) {

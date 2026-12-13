@@ -153,6 +153,34 @@ class OneLane(unittest.TestCase):
             return tuple(self.value(d, c) for c in x[3:])
         self.fail(f'{cid} is not a constant: {x}')
 
+    def test_shadow_tiled_deferred_shader_from_mali_log(self):
+        import ctypes
+        bundle = SOURCE.parents[3] / '.work/sxsg-input/01005EA01C0FC000_build/android/shaders.dmsv'
+        if not bundle.is_file():
+            self.skipTest('the locally extracted Shadow shader bundle is absent')
+        lib = ctypes.CDLL('libzstd.so')
+        lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        data = bundle.read_bytes()
+        count = struct.unpack_from('<I', data, 8)[0]
+        for i in range(count):
+            key, stage, off, size, _, _, raw_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+            if key != 0x0ac18878bfffc3ea or stage != 5:
+                continue
+            buf = ctypes.create_string_buffer(raw_size)
+            self.assertEqual(lib.ZSTD_decompress(buf, raw_size, data[off:off + size], size), raw_size)
+            words = list(struct.unpack(f'<{raw_size // 4}I', buf.raw))
+            break
+        else:
+            self.fail('Shadow tiled-deferred shader was not found')
+        self.validate(words)
+        status, rewritten = self.run_rewrite(words, 0)
+        self.assertEqual(status, 'rewritten')
+        self.validate(rewritten)
+        ops = [inst[0] & 0xffff for inst in parse(rewritten)]
+        self.assertNotIn(339, ops)  # ballot is lowered
+        self.assertNotIn(345, ops)  # shuffle is lowered
+
     def test_fragment_rewritten(self):
         words, i = fragment()
         self.validate(words)

@@ -130,6 +130,11 @@ void vk_lrz_forget(vkimg_t *im) { if (g_lrz_prev == im) g_lrz_prev = NULL; }   /
 // 0: no pass could be begun (no render pass or framebuffer, and no dynamic rendering to fall back on): the caller records nothing that needs one
 static int pass_commit(void) {
     if (S.pass_open != 2) return S.pass_open == 1;
+    if (P_ri.colorAttachmentCount > V.props.limits.maxColorAttachments) {
+        VKRED_ONCE(178, "pass needs %u colour attachments, device limit is %u; pass skipped",
+                    P_ri.colorAttachmentCount, V.props.limits.maxColorAttachments);
+        return 0;
+    }
     vkimg_t *dim = S.daspect ? P_att[8].im : NULL;
     if (!g_x_nobar) vk_img_barrier_pass(vk_cmd());
     if (P_cut_touch) { lrz_touch(dim, (g_lrz_touch & LRZ_CUT) != 0); P_cut_touch = 0; }
@@ -399,12 +404,20 @@ static void lin_back(void) {
     for (int i = 0; i < S.ncol && i < 8; i++) {
         vkimg_t *im = P_att[i].im; const tex_t *t = S.rt_has_col[i] ? &S.rt_col[i] : NULL; const vkfmt_t *f = t ? vk_fmt(t->d.format) : NULL;
         if (!im || im == &g_s0_image || !t || !t->mem || !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) || !f || !f->bpb || f->bw > 1 || im->levels != 1 || im->layers != 1 || im->d != 1) continue;
-        size_t stride = t->d.stride ? t->d.stride : (size_t)im->w * f->bpb, len = stride * (im->h - 1) + (size_t)im->w * f->bpb; VkBuffer b; VkDeviceSize o;
-        if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_at((uint64_t)(uintptr_t)t->mem, len, &b, &o) || o % f->bpb) continue;
+        size_t stride = t->d.stride ? t->d.stride : (size_t)im->w * f->bpb, len = stride * (im->h - 1) + (size_t)im->w * f->bpb; VkBuffer b; VkDeviceSize o; vkpool_t *pool = NULL;
+        uint64_t addr = (uint64_t)(uintptr_t)t->mem;
+        if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_pool_at(addr, 1, &b, &o, &pool) || !pool || pool->hi <= addr || o % f->bpb) continue;
+        int split = len > pool->hi - addr;
+        if (split && len > (8ull << 20)) continue;   // keep large targets from creating a large transient buffer
+        VkBuffer dst = b; VkDeviceSize dst_off = o;
+        if (split) vk_scratch(len, 16, &dst, &dst_off);
         VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
-        VkBufferImageCopy r = {o, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
-        vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &r); vk_img_barrier_all(cb);
-        void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote((uint64_t)(uintptr_t)t->mem, len); vk_readback_unknown();
+        VkBufferImageCopy r = {dst_off, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
+        vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, dst, 1, &r); vk_img_barrier_all(cb);
+        int copied = split ? vk_buf_copy_chunks(cb, addr, len, dst, dst_off, 1) : 1;
+        if (!copied) { VKRED_ONCE(182, "linear render target %ux%u could not be copied across pool chunks", im->w, im->h); continue; }
+        void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote(addr, len); vk_readback_unknown();
+        if (split) { static int ns; if (ns++ < 4) VKLOG("linear render target %ux%u copied back across %d pool chunks", im->w, im->h, copied); }
         { static int n; if (n++ < 4) VKLOG("linear render target %ux%u (nvn format %#x, stride %zu) copied back to its storage %p", im->w, im->h, t->d.format, stride, (void *)t->mem); }
     }
 }
@@ -442,7 +455,16 @@ static void bc_draw_back(void) {
 }
 static int fast_clear_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_VK_FAST_CLEAR"); on = e && atoi(e) != 0; }
+    if (on < 0) {
+        const char *e = getenv("DM_VK_FAST_CLEAR");
+        if (e && !strcmp(e, "auto")) {
+            // Keep clears in render-pass loadOps on the mobile tile renderers we target:
+            // an explicit vkCmdClear* may write the whole image out of tile memory.
+            on = !vk_is_mali() && !vk_is_adreno6xx() && !vk_is_adreno7xx();
+        } else on = e && atoi(e) != 0;
+        VKLOG("clear-only pass path: %s (driver %s, DM_VK_FAST_CLEAR=%s)",
+              on ? "direct image clears" : "render-pass loadOp CLEAR", vk_driver_kind(), e ? e : "unset/off");
+    }
     return on;
 }
 static int fast_clear_empty_pass(void) {
@@ -793,6 +815,11 @@ typedef struct { uint32_t ncol, cfmt[8], dfmt, samples, mask; } mckey;
 static struct { VkPipelineLayout pl; VkShaderModule vs, fs; int bad; mckey k[32]; VkPipeline p[32]; int n; } g_mc;
 static VkPipeline mc_pipeline(uint32_t mask) {
     mckey k; memset(&k, 0, sizeof k); k.ncol = (uint32_t)S.ncol; for (int i = 0; i < S.ncol && i < 8; i++) k.cfmt[i] = (uint32_t)S.cfmt[i];
+    if (k.ncol > V.props.limits.maxColorAttachments) {
+        VKRED_ONCE(179, "masked-clear pipeline needs %u colour attachments, device limit is %u", k.ncol,
+                    V.props.limits.maxColorAttachments);
+        return VK_NULL_HANDLE;
+    }
     k.dfmt = (uint32_t)S.dfmt; k.samples = S.samples ? S.samples : 1; k.mask = mask;
     for (int i = 0; i < g_mc.n; i++) if (!memcmp(&g_mc.k[i], &k, sizeof k)) return g_mc.p[i];
     if (g_mc.bad || g_mc.n == 32) return VK_NULL_HANDLE;
@@ -822,7 +849,13 @@ static VkPipeline mc_pipeline(uint32_t mask) {
     VkRenderPass prp = rp_on() ? rp_compat(k.ncol, k.cfmt, k.dfmt, k.samples) : VK_NULL_HANDLE;
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, prp ? NULL : &rci, 0, 2, ss, &vin, &ia, NULL, &vs, &rs, &ms, &ds, &cb, &dy, g_mc.pl, prp, 0, VK_NULL_HANDLE, -1};
     VkPipeline p = VK_NULL_HANDLE;
-    if ((!prp && !V.has_dynrender) || vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &p)) { VKRED_ONCE(32, "masked clear pipeline failed: cleared in full"); p = VK_NULL_HANDLE; }
+    VkResult r=VK_ERROR_INITIALIZATION_FAILED;
+    if (prp || V.has_dynrender) {
+        vk_pipeline_cache_pipeline_begin();
+        r=vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &p);
+        vk_pipeline_cache_pipeline_end();
+    }
+    if (r) { VKRED_ONCE(32, "masked clear pipeline failed: cleared in full"); p = VK_NULL_HANDLE; }
     vk_pipeline_cache_changed();
     g_mc.k[g_mc.n] = k; g_mc.p[g_mc.n++] = p; return p;
 }

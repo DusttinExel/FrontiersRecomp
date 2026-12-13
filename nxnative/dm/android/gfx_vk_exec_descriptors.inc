@@ -43,7 +43,7 @@ static void shader_cpu_ready(const vkshader_t *s, int stage) {
         if (b->samp == RS_UBO) uniform_ready(stage, b->samp_arg & 0xff, b->samp_arg >> 8, 1);
     }
 }
-static void graphics_cpu_ready(void) { if (!g_vk_cpu_ready) return; for (int st = 0; st < 3; st++) shader_cpu_ready(S.sh[st], st); }
+static void graphics_cpu_ready(void) { if (!g_vk_cpu_ready) return; for (int st = 0; st < 3; st++) if (S.sh[st] && !S.sh[st]->direct_handles) shader_cpu_ready(S.sh[st], st); }
 static uint32_t ubo_word(int st, int reg, int off) {
     const p_bind_buf *u = reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL; uint32_t v = 0;
     if (u && u->addr && off >= 0 && (uint64_t)off + 4 <= (u->size ? u->size : 4) && vk_pool_of(u->addr + off, 4)) vk_ubd_read(u->addr + off, 4, (uint8_t *)&v);   // with the deferred updates
@@ -239,6 +239,18 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         }
     }
     if (!ii->imageView) {
+        // A registered non-cube image bound where a cube is required cannot
+        // form a valid Vulkan view. Record the shader and binding once per
+        // stage so the source of the existing typed-dummy fallback is visible.
+        if (t && b->dim == 3 && st >= 0 && st < 6) {
+            static unsigned warned[6];
+            if (warned[st] < 3) {
+                warned[st]++;
+                VKLOG("[vk] cube fallback: stage %d shader %016llx binding %u texture id %d target %d %ux%u format %#x", st,
+                      (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0), (unsigned)b->binding, tid,
+                      t->d.target, (unsigned)t->d.width, (unsigned)t->d.height, (unsigned)t->d.format);
+            }
+        }
         if (g_tracing) VKLOG("  texture binding %d handle %#llx id %d: no texture (%s) → a dummy view", b->binding, (unsigned long long)h, tid, !tid ? "ID 0" : g_var_now == 3 ? "variant 3" : !t ? "the ID is not registered" : "no view");
         const vkfmt_t *f = t ? vk_fmt(t->d.format) : NULL;
         ii->imageView = vk_dummy_view(b->dim == 0xff ? 1 : b->dim, b->flags & 1, (b->flags & 2) != 0, storage, f && f->is_int); num = f && f->is_int ? (f->is_sint ? 2 : 1) : 0;
@@ -683,12 +695,7 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs, int *bk_out, int 
 // indirect_c0 (compute only): a fresh segment for this dispatch's GPU-written counts; never put mutable bytes in drv_shared's content cache.
 static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescriptorBufferInfo *indirect_c0) {
     // Check before descriptor memo hits: storage/unknown descriptors can write beyond tracked transfer ranges.
-    if (__builtin_expect(g_vk_readback_ranges != 0, 0)) for (int i = 0; i < s->nbind; i++) {
-        int d = s->b[i].desc;
-        int k = s->b[i].kind;
-        if (k == RK_SBUF || k == RK_SBUF_UBO || k == RK_IMG || k == RK_IMG_UBO || k == RK_IMG_TBUF) { vk_readback_unknown(); break; }
-        if (d != RD_UBO && d != RD_SAMPLED && d != RD_TBUF && d != RD_IMAGE && d != RD_SAMPLER) { vk_readback_unknown(); break; }
-    }
+    if (g_vk_readback_ranges && !s->readback_safe) vk_readback_unknown();
     persist_sync();
     int memo = st < 3 && !g_x_nosetmemo && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && !g_ubolog_key && g_td_off < 0 && set_memo_ok(s), verify = 0;
     uint32_t vd[96]; uint64_t vum = 0, vim = 0; int hit_bk = 0, hit_way = 0;   // verify: what the memo gave

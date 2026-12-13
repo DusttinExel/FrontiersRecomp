@@ -172,10 +172,10 @@ static void cpu_ready_config(void) {
     g_vk_cpu_ready = !(e && !atoi(e));   // live A/B: =0 leaves CPU reads unsynchronized
 }
 static void x_read(void) { cpu_ready_config(); const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128; g_sub_pass = 0;
-    if (!g_x_cbdraws && (vk_is_mali() || vk_is_adreno6xx() || vk_is_xclipse() || !strcmp(vk_driver_kind(), "qualcomm"))) {
+    if (!g_x_cbdraws && (vk_is_mali() || vk_is_adreno6xx() || vk_is_adreno7xx() || vk_is_xclipse() || !strcmp(vk_driver_kind(), "qualcomm"))) {
         g_x_cbdraws = 384;
         static int logged;
-        if (!logged++) VKLOG("%s GPU/driver: capping DM_VK_CB_DRAWS at %d to avoid command-buffer/tiler overflow", vk_is_mali() ? "Mali" : vk_is_xclipse() ? "Xclipse" : vk_is_adreno6xx() ? "Adreno 6xx" : "Qualcomm proprietary", g_x_cbdraws);
+        if (!logged++) VKLOG("%s GPU/driver: capping DM_VK_CB_DRAWS at %d to avoid command-buffer/tiler overflow", vk_is_mali() ? "Mali" : vk_is_xclipse() ? "Xclipse" : vk_is_adreno6xx() ? "Adreno 6xx" : vk_is_adreno7xx() ? "Adreno 7xx" : "Qualcomm proprietary", g_x_cbdraws);
     }
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }

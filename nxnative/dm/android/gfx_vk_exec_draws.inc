@@ -196,6 +196,22 @@ static void try_fast_load(int prim, int indexed, int var) {
     }
     if (up) g_vkst.folded += up;
 }
+// Per-submission cache for vertex/index ranges that cross a ZC_CHUNK pool boundary.
+static int cross_chunk_stage(uint64_t addr, uint64_t size, VkBuffer *buf_out, VkDeviceSize *off_out) {
+    if (!size || size > (8ull << 20) || !mtl_addr(addr, size, NULL, NULL)) return 0;
+    static struct { uint64_t a, n, ep, gen; VkBuffer b; VkDeviceSize o; } cc[16];
+    unsigned k = (unsigned)((addr >> 8) ^ (size >> 4)) % 16u;
+    if (cc[k].a == addr && cc[k].n == size && cc[k].ep == g_set_epoch && cc[k].gen == g_ubd_gen && cc[k].b) {
+        *buf_out = cc[k].b; *off_out = cc[k].o; return 1;
+    }
+    VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
+    uint8_t *dst = vk_scratch(size, 16, &sb, &so);
+    if (!dst) return 0;
+    vk_ubd_read(addr, size, dst);
+    cc[k] = (typeof(cc[0])){addr, size, g_set_epoch, g_ubd_gen, sb, so};
+    *buf_out = sb; *off_out = so;
+    return 1;
+}
 static int prepare_draw(int prim, int indexed) {
     // DM_VK_CB_DRAWS (read every submission, default 128, 0 = never): the replay is cut every that many draws and what is recorded goes to the GPU at once
     // (vk_cmd_split), so the GPU works on the frame while the rest is replayed instead of after all of it: NEO's Scramble Crossing 36.7 → 15.7 ms a frame
@@ -430,7 +446,9 @@ static int prepare_draw(int prim, int indexed) {
         uint64_t kh = fnv(1469598103934665603ull, &k, sizeof k); VKLOG("ubo: present %llu pipeline %p key %016llx um %llx/%llx im %llx/%llx", (unsigned long long)g_tex_frame, (void *)p, (unsigned long long)kh,
               (unsigned long long)k.um[0], (unsigned long long)k.um[1], (unsigned long long)k.im[0], (unsigned long long)k.im[1]); }
     nbind = k.nbind;
-    for (uint32_t i = 0; i < nbind; i++) binds[i] = (uint8_t)k.bind[i].binding;
+    // Keep the source flag alongside the physical slot in the fast draw cache.
+    for (uint32_t i = 0; i < nbind; i++)
+        binds[i] = (uint8_t)(k.bind[i].binding == 16 ? 0x80u | default_vertex_slot(&k) : k.bind[i].binding);
     rd_flag = k.raster_discard;
     if (!g_tracing && !var && !S.sh[2] && !pfast_fdz_active) {
         g_pfast.pipe_gen = g_pipe_gen; g_pfast.epoch = g_set_epoch; g_pfast.prim = prim; g_pfast.indexed = indexed;
@@ -467,10 +485,13 @@ have_pipeline:
         uint32_t run_first = 0, run_cnt = 0;
         VkBuffer run_b[17]; VkDeviceSize run_o[17];
         for (uint32_t i = 0; i < nbind; i++) {
-            uint32_t b = binds[i]; VkBuffer buf; VkDeviceSize off; vkpool_t *vp = NULL;
-            if (b == 16) { buf = vk_default_attribute_buffer(); off = 0; }
+            uint32_t b = binds[i] & 0x7fu; VkBuffer buf; VkDeviceSize off; vkpool_t *vp = NULL;
+            if (binds[i] & 0x80u) { buf = vk_default_attribute_buffer(); off = 0; }
             else if (!vk_buf_pool_at(S.vbuf[b].address, 1, &buf, &off, &vp)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
-            else if (S.vbuf[b].size && vp && S.vbuf[b].address + S.vbuf[b].size > vp->hi && vp->hi < vp->end) vk_cross(2, S.vbuf[b].address, S.vbuf[b].size, vp);
+            else if (S.vbuf[b].size && vp && S.vbuf[b].address + S.vbuf[b].size > vp->hi && vp->hi < vp->end) {
+                vk_cross(2, S.vbuf[b].address, S.vbuf[b].size, vp);
+                cross_chunk_stage(S.vbuf[b].address, S.vbuf[b].size, &buf, &off);
+            }
             if (g_var_now == 5) { buf = vk_zero_buffer(); off = 0; }
             if (b < 17 && (fresh || g_bc.vb[b] != buf || g_bc.vo[b] != off)) {
                 if (run_cnt && b == run_first + run_cnt) {

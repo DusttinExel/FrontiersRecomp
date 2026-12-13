@@ -145,7 +145,7 @@ static int rot_setup(void) {
         VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
         VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &g_sfmt};
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci, 0, 2, ss, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &cbs, &dy, g_rot.layout, VK_NULL_HANDLE};
-        if (!r) r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_rot.pipe);
+        if (!r) { vk_pipeline_cache_pipeline_begin(); r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_rot.pipe); vk_pipeline_cache_pipeline_end(); }
         vk_pipeline_cache_changed();
         if (vm) vkDestroyShaderModule(V.dev, vm, NULL); if (fm) vkDestroyShaderModule(V.dev, fm, NULL);
         if (r) { g_rot.pipe = VK_NULL_HANDLE; VKRED_ONCE(111, "pre-rotation: pipeline for format %d: %d; the compositor turns the picture", g_sfmt, r); return 0; }
@@ -325,7 +325,9 @@ static int cas_setup(void) {
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, crp ? NULL : &rci, 0, 2, ss, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &cbs, &dy, g_cas.layout, crp};
         for (int m = 0; m < 3 && !r; m++) {
             spec_val = m;
+            vk_pipeline_cache_pipeline_begin();
             r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_cas.pipe[m]);
+            vk_pipeline_cache_pipeline_end();
         }
         vk_pipeline_cache_changed();
         if (vm) vkDestroyShaderModule(V.dev, vm, NULL);
@@ -567,8 +569,8 @@ static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, in
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
 // its height, about 2.7 mm on a 6.7" phone and 3.6 mm on the 8.8" tablet) and smaller only when the widest row would not fit beside its control
-static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
-static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select"};   // the rows that are a button: its word
+static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
+static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select"};   // the rows that are a button: its word
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
 static const char *const OVM_DRIVERS[2] = {"System", "Turnip"};
@@ -577,6 +579,10 @@ static const char *const OVM_SCHEMES[3] = {"Auto", "Standard", "Classic"};
 static const char *const OVM_FSR_MODES[3] = {"Off", "Low", "High"};
 static const char *const OVM_QUALITIES[3] = {"Low", "Medium", "High"};
 __attribute__((weak)) void dm_driver_label(char *out, int cap) { if (cap > 0) out[0] = 0; }
+__attribute__((weak)) void dm_menu_dlc_label(char *out, int cap) { snprintf(out, (size_t)cap, "Install"); }
+__attribute__((weak)) void dm_menu_lsfg_label(char *out, int cap) { snprintf(out, (size_t)cap, "Off"); }
+__attribute__((weak)) void dm_menu_lsfg_dll_label(char *out, int cap) { snprintf(out, (size_t)cap, "Select"); }
+__attribute__((weak)) void dm_menu_pad_label(char *out, int cap) { snprintf(out, (size_t)cap, "Nintendo"); }
 static void ov_menu_panel(const ov_canvas *cv, int st) {
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
     float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f;
@@ -658,11 +664,22 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             const char *val = OVM_QUALITIES[q];
             float bw = cv_text_w(val, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, val, 0, 0, is);
+        } else if (it == OVM_DLC) {
+            char v[32]; dm_menu_dlc_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it == OVM_LSFG) {
+            char v[32]; dm_menu_lsfg_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it == OVM_LSFG_DLL) {
+            char v[32]; dm_menu_lsfg_dll_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
         } else if (OVM_BUTTONS[it]) {   // a button
             float bw = cv_text_w(OVM_BUTTONS[it], is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f}; cv_button_s(cv, b, OVM_BUTTONS[it], 0, 0, is);
-        } else if (it == OVM_PAD) {   // face buttons: Nintendo | Xbox
-            int cur = (st >> 28) & 1;
-            const char *value = OVM_PADS[cur];
+        } else if (it == OVM_PAD) {   // face buttons: Nintendo | Xbox | PlayStation
+            char value[32]; dm_menu_pad_label(value, (int)sizeof value);
             float bw = cv_text_w(value, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, value, 0, 0, is);
         } else {   // a switch
@@ -1028,7 +1045,9 @@ static int overlay_ready(VkCommandBuffer cb, uint32_t k, int menu) {   // k: thi
         VkRenderPass orp = V.has_dynrender ? VK_NULL_HANDLE : ov_rp();
         if (!V.has_dynrender && !orp) { vkDestroyShaderModule(V.dev, vm, NULL); vkDestroyShaderModule(V.dev, fm, NULL); return 0; }
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, orp ? NULL : &rci, 0, 2, ss, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &cbs, &dy, g_ov.layout, orp};
+        vk_pipeline_cache_pipeline_begin();
         VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_ov.pipe);
+        vk_pipeline_cache_pipeline_end();
         vk_pipeline_cache_changed();
         vkDestroyShaderModule(V.dev, vm, NULL); vkDestroyShaderModule(V.dev, fm, NULL);
         if (r) { VKRED_ONCE(92, "overlay pipeline failed: %d", r); return 0; }
@@ -1175,7 +1194,7 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
     }
     if (max_inflight < 8) vkWaitForFences(V.dev, 1, &g_pfence[(k + 8 - max_inflight) % 8], 1, UINT64_MAX);
     VkFormat want = im->fmt == VK_FORMAT_R8G8B8A8_SRGB || im->fmt == VK_FORMAT_B8G8R8A8_SRGB || im->fmt == VK_FORMAT_A8B8G8R8_SRGB_PACK32 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    if (want != g_want) { g_want = want; swap_destroy(); if (!swap_make()) return; }   // once, at the first present of the other kind
+    if ((ticket || !g_swap) && want != g_want) { g_want = want; swap_destroy(); if (!swap_make()) return; }   // once, at the first present of the other kind
     uint32_t idx; VkResult r = vkAcquireNextImageKHR(V.dev, g_swap, UINT64_MAX, g_acq[k], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { swap_destroy(); if (!swap_make()) return; r = vkAcquireNextImageKHR(V.dev, g_swap, UINT64_MAX, g_acq[k], VK_NULL_HANDLE, &idx); }
     if (r < 0) { VKRED_ONCE(90, "vkAcquireNextImageKHR: %d", r); return; }
@@ -1288,9 +1307,13 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
         if (V.has_dynrender) vkCmdEndRendering(cb); else vkCmdEndRenderPass(cb);
         lay = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     } else {
-        if (turned && !g_rot.img && !rot_setup()) {
-            // If g_rot setup fails during fallback, blit directly to swapchain image.
-            tgt = g_simg[idx]; tview = g_sview[idx]; turned = 0;
+        if (turned && !g_rot.img) {
+            if (rot_setup()) {
+                tgt = g_rot.img; tview = g_rot.view;
+            } else {
+                // If g_rot setup fails during fallback, blit directly to swapchain image.
+                tgt = g_simg[idx]; tview = g_sview[idx]; turned = 0;
+            }
         }
         barrier_stage(cb, tgt, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         if (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height) {
@@ -1430,7 +1453,27 @@ static void *present_thread(void *arg) {
         }
         typeof(g_pq[0]) e = g_pq[g_pq_tail % PQ_N];
         pthread_mutex_unlock(&g_pq_mu);
-        if (e.im) { last = e; pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(e.im, e.has_crop ? e.crop : NULL, e.period, e.n); pthread_mutex_unlock(&g_present_mu); }
+        if (e.im) {
+            last = e;
+            extern int vk_fg_frame(vkimg_t *game, vkimg_t *gen_out[3], uint64_t *hold_ns, uint64_t vsync_ns);
+            vkimg_t *fg_gen[3] = {0}; uint64_t fg_hold = 0;
+            uint64_t vsync_ns = g_refresh_ns ? g_refresh_ns : 16666667ull;
+            int fg_n = vk_fg_frame(e.im, fg_gen, &fg_hold, vsync_ns);
+            if (fg_n > 0) atomic_fetch_add(&g_fps_frames, (uint64_t)fg_n);
+            pthread_mutex_lock(&g_present_mu);
+            if (swap_make()) {
+                if (fg_n > 0) {
+                    double sub_p = e.period > 0 ? e.period / (double)(fg_n + 1) : (fg_hold > 0 ? (double)fg_hold / 1e9 : -1);
+                    for (int g = 0; g < fg_n; g++) {
+                        if (fg_gen[g]) present_window(fg_gen[g], e.has_crop ? e.crop : NULL, sub_p, 0);
+                    }
+                    present_window(e.im, e.has_crop ? e.crop : NULL, sub_p, e.n);
+                } else {
+                    present_window(e.im, e.has_crop ? e.crop : NULL, e.period, e.n);
+                }
+            }
+            pthread_mutex_unlock(&g_present_mu);
+        }
         pthread_mutex_lock(&g_pq_mu); g_pq_tail++; g_pq_done = e.n; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }
     return NULL;
@@ -1484,6 +1527,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     static int game_rate = -1; static uint64_t game_rate_at; double wperiod = period;
     if (game_rate < 0 || g_presents - game_rate_at >= 60) { game_rate = dm_pacing_window_game_rate(); game_rate_at = g_presents; }
     if (game_rate) { int nvn_game_fps(void); int gf = nvn_game_fps(); if (gf > 0 && 1.0 / gf < wperiod) wperiod = 1.0 / gf; }
+    { extern int vk_fg_get_mode(void); int fg_mode = vk_fg_get_mode(); if (fg_mode > 0 && wperiod > 0) wperiod /= (double)(fg_mode >= 2 ? 3 : 2); }
     static ANativeWindow *rate_win; static double rate_period, want_period; static uint64_t want_since;
     if (wperiod != want_period) { want_period = wperiod; want_since = g_presents; }
     if (g_win && (g_win != rate_win || (wperiod != rate_period && (wperiod < rate_period || g_presents - want_since >= 60)))) { rate_win = g_win; rate_period = wperiod; dm_perf_window(g_win, wperiod > 0 ? 1.0 / wperiod : 60); }

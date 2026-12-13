@@ -1239,14 +1239,86 @@ static int game_rodata_apply_words(const game_rodata_word *w, unsigned n, int ta
     return ok;
 }
 
-void dm_game_pad_layout_patch(int xbox) {
-    if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
+typedef struct { uint8_t *page; int executable; } game_pad_page;
+
+// Validate the full Sonic UI/input patch before changing any guest memory, then
+// open all required pages together. This keeps prompts and action tables in sync
+// if one instruction or rodata value no longer matches the known game build.
+static int game_pad_apply_words(game_code_word *code, unsigned ncode,
+                                game_rodata_word *data, unsigned ndata, int mode) {
+    game_pad_page pages[64]; unsigned np = 0;
+    if (!ncode || !ndata) return 0;
+    for (unsigned kind = 0; kind < 2; kind++) {
+        unsigned n = kind ? ndata : ncode;
+        for (unsigned i = 0; i < n; i++) {
+            module_t *m; uint32_t off, cur; int match = 0, executable = !kind;
+            if (!kind) {
+                game_code_word *w = &code[i]; m = w->m; off = w->off;
+                if (!m || (uint64_t)off + 4 > m->text_end) {
+                    LOG("[patch] refused button layout %d: %s+%#x out of code range", mode, m ? m->name : "?", off);
+                    return 0;
+                }
+                memcpy(&cur, m->base + off, sizeof cur);
+                match = cur == w->want;
+                for (unsigned j = 0; !match && j < sizeof w->was / sizeof w->was[0]; j++)
+                    if (w->was[j] && cur == w->was[j]) match = 1;
+            } else {
+                game_rodata_word *w = &data[i]; m = w->m; off = w->off;
+                if (!m || (uint64_t)off + 4 > m->size) {
+                    LOG("[patch] refused button layout %d: %s+%#x out of data range", mode, m ? m->name : "?", off);
+                    return 0;
+                }
+                memcpy(&cur, m->base + off, sizeof cur);
+                match = cur == w->want || cur == w->stock || cur == w->alt;
+            }
+            if (!match) {
+                LOG("[patch] refused button layout %d: %s+%#x has unexpected %s %#x", mode, m->name, off, kind ? "data" : "instruction", cur);
+                return 0;
+            }
+            uint8_t *page = (uint8_t *)((uintptr_t)(m->base + off) & ~(uintptr_t)0x3fff);
+            unsigned j; for (j = 0; j < np && pages[j].page != page; j++);
+            if (j == np) {
+                if (np == sizeof pages / sizeof pages[0]) {
+                    LOG("[patch] too many pages for button layout %d", mode);
+                    return 0;
+                }
+                pages[np++] = (game_pad_page){page, executable};
+            } else if (executable) pages[j].executable = 1;
+        }
+    }
+    unsigned opened = 0;
+    for (; opened < np; opened++) {
+        int prot = PROT_READ | PROT_WRITE | (pages[opened].executable ? PROT_EXEC : 0);
+        if (mprotect(pages[opened].page, 0x4000, prot)) break;
+    }
+    if (opened != np) {
+        while (opened) {
+            game_pad_page *p = &pages[--opened];
+            mprotect(p->page, 0x4000, PROT_READ | (p->executable ? PROT_EXEC : 0));
+        }
+        LOG("[patch] could not open all pages for button layout %d", mode);
+        return 0;
+    }
+    for (unsigned i = 0; i < ndata; i++)
+        __atomic_store_n((uint32_t *)(void *)(data[i].m->base + data[i].off), data[i].want, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < ncode; i++) {
+        __atomic_store_n((uint32_t *)(void *)(code[i].m->base + code[i].off), code[i].want, __ATOMIC_RELEASE);
+        __builtin___clear_cache((char *)(code[i].m->base + code[i].off), (char *)(code[i].m->base + code[i].off + 4));
+    }
+    int ok = 1;
+    for (unsigned i = 0; i < np; i++)
+        if (mprotect(pages[i].page, 0x4000, PROT_READ | (pages[i].executable ? PROT_EXEC : 0))) ok = 0;
+    if (!ok) LOG("[RED] [patch] button-layout pages could not all be restored read-only");
+    return ok;
+}
+
+int dm_game_pad_layout_patch(int xbox) {
     module_t *main = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
-    if (!main) return;
+    if (!main) return 0;
     if (!strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a")) {
         game_code_word w = {main, 0x60d710u, xbox ? 0x12197908u : 0x321a0108u, {0x321a0108u, 0x12197908u}};
-        if (!game_code_apply_words(&w, 1, xbox ? 1 : 0)) return;
+        if (!game_code_apply_words(&w, 1, xbox ? 1 : 0)) return -1;
         if (main->size > 0x2a224f8u) {
             uint8_t **slot = *(uint8_t ***)(main->base + 0x2a224f0u);
             if (slot && *slot) {
@@ -1255,6 +1327,8 @@ void dm_game_pad_layout_patch(int xbox) {
             }
         }
         LOG("[input] applied Shadow UI confirm/cancel layout: %s", xbox ? "Xbox (Bottom=Confirm, Right=Cancel)" : "Nintendo (Right=Confirm, Bottom=Cancel)");
+        if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
+        return 1;
     } else if (!strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f")) {
         static const struct { uint32_t off, orig; } sonic_icon_sites[] = {
             {0x0eb636cu, 0x39407d08u}, {0x0eda778u, 0x39407d08u}, {0x0f07cd0u, 0x39407d08u}, {0x0f141ccu, 0x39407d08u},
@@ -1289,19 +1363,23 @@ void dm_game_pad_layout_patch(int xbox) {
             // table1 (Classic): Jump(0), Homing(1), Stomp/Slide(2), Light Dash(3), Classic Boost(4)
             {0x257fda4u, 1u, 0u}, {0x257fdb4u, 1u, 0u}, {0x257fdc4u, 0u, 1u}, {0x257fdd4u, 2u, 3u}, {0x257fde4u, 3u, 2u},
         };
+        static int g_sonic_boot_xbox = -1;
+        if (g_sonic_boot_xbox < 0) g_sonic_boot_xbox = xbox ? 1 : 0;
         game_rodata_word rwords[sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]];
         memset(rwords, 0, sizeof rwords);
         for (unsigned i = 0; i < sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]; i++) {
             rwords[i].m = main;
             rwords[i].off = sonic_ro_entries[i].off;
-            rwords[i].want = xbox ? sonic_ro_entries[i].xb : sonic_ro_entries[i].stock;
+            rwords[i].want = g_sonic_boot_xbox ? sonic_ro_entries[i].xb : sonic_ro_entries[i].stock;
             rwords[i].stock = sonic_ro_entries[i].stock;
             rwords[i].alt = sonic_ro_entries[i].xb;
         }
-        int cok = game_code_apply_words(cwords, sizeof cwords / sizeof cwords[0], xbox ? 1 : 0);
-        int rok = game_rodata_apply_words(rwords, sizeof rwords / sizeof rwords[0], xbox ? 1 : 0);
-        if (cok && rok) {
-            LOG("[input] applied Sonic UI prompts & controls layout: %s", xbox ? "Xbox (Bottom=Confirm/Jump, Right=Cancel/Stomp)" : "Nintendo (Right=Confirm, Bottom=Jump)");
-        }
+        if (!game_pad_apply_words(cwords, sizeof cwords / sizeof cwords[0],
+                                  rwords, sizeof rwords / sizeof rwords[0], xbox ? 1 : 0)) return -1;
+        LOG("[input] applied Sonic UI prompts & controls layout: %s", xbox ? "Xbox (Bottom=Confirm/Jump, Right=Cancel/Stomp)" : "Nintendo (Right=Confirm, Bottom=Jump)");
+        if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
+        return 1;
     }
+    LOG("[input] no native face-button patch for main build %s; applying the generic overlay setting only", main->build_id);
+    return 0;
 }

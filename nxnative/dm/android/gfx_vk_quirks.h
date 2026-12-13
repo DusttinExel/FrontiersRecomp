@@ -9,6 +9,8 @@
 enum vk_quirk {
     VQ_LRZ_TOUCH,    // Adreno LRZ: one-texel depth reads around passes that load depth (gfx_vk_exec_passes.inc lrz_touch); default of DM_VK_LRZ_TOUCH
     VQ_GS_SPLIT,     // geometry-shader split draws (gfx_vk_gs_split.c) run on this GPU when a profile asks (DM_VK_GS_SPLIT=1)
+    VQ_MALI_SHADOW_MRT_GBUF_ENCODE, // Mali #14/#15: keep shader 4f17add66262207a's original G-buffer encoding
+    VQ_MALI_UBO_DYN_COMP,           // Mali #7/#10/#13/#14/#15/#21: rewrite dynamic UBO vec4 component OpAccessChain
     VQ_COUNT
 };
 
@@ -26,4 +28,5 @@ static inline int vk_quirk(enum vk_quirk q) { return g_vk_quirks[q]; }
 const char *vk_driver_kind(void);   // "qualcomm", "turnip", "mali", ... or "unknown": for logs and porter's driver choice
 int vk_is_mali(void);                // ARM Mali (proprietary or PanVK)
 int vk_is_adreno6xx(void);           // Adreno 6xx family (e.g. A610/A618/A619/A640/A650/A660)
+int vk_is_adreno7xx(void);           // Adreno 7xx family (e.g. A710/A720/A725/A730/A740/A750)
 int vk_is_xclipse(void);             // Samsung Xclipse (AMD RDNA mobile GPU + proprietary Vulkan)

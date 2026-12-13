@@ -88,7 +88,10 @@ void load_modules(const char *dir, const char **names, int n);
 void dm_game_fps_patch(int target_fps);
 void dm_game_render_patch(int width, int height);
 void dm_game_quality_patch(int preset);
-void dm_game_pad_layout_patch(int xbox);
+// Returns 1 when a supported game build was patched, 0 when this is not a
+// supported game build (the generic overlay can still use the selected labels),
+// and -1 when a supported build refused the patch.
+int dm_game_pad_layout_patch(int xbox);
 void run_module_inits(void);
 module_t *nro_find(const uint8_t sha256[32]);   // the mapped NRO with this hash (loader.c)
 int nro_refused(const uint8_t sha256[32]);      // an NRO the pack refused (an online SDK, nro.tsv "refused")

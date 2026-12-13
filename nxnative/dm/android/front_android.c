@@ -57,7 +57,56 @@ void front_screen_match(int fps) { (void)fps; }
 
 // ---------------- the app ----------------
 static ANativeActivity *g_act;
-static jmethodID g_audio_menu_method, g_driver_picker_method;
+static jmethodID g_audio_menu_method, g_driver_picker_method, g_update_picker_method, g_dlc_picker_method, g_lsfg_picker_method;
+static _Atomic int g_dlc_installed_count;
+void dm_overlay_redraw(void);
+static void menu_call_activity_void(jmethodID mid, const char *what) {
+    if (!g_act || !g_act->vm || !g_act->clazz || !mid) return;
+    JNIEnv *e = NULL; int attached = 0;
+    if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &e, NULL) != JNI_OK) return;
+        attached = 1;
+    }
+    (*e)->CallVoidMethod(e, g_act->clazz, mid);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); LOG("[menu] %s failed", what); }
+    if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
+}
+JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnDlcInstalled(JNIEnv *env, jclass cls, jint count, jstring jerr) {
+    (void)cls;
+    const char *err = jerr ? (*env)->GetStringUTFChars(env, jerr, NULL) : NULL;
+    if ((!err || !*err) && count > 0) atomic_fetch_add(&g_dlc_installed_count, count);
+    if (err) (*env)->ReleaseStringUTFChars(env, jerr, err);
+    dm_overlay_redraw();
+}
+JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnLsfgImported(JNIEnv *env, jclass cls, jstring jpath, jstring jerr) {
+    (void)cls; (void)jpath;
+    const char *err = jerr ? (*env)->GetStringUTFChars(env, jerr, NULL) : NULL;
+    if (!err || !*err) { extern void vk_fg_dll_imported(void); vk_fg_dll_imported(); }
+    if (err) (*env)->ReleaseStringUTFChars(env, jerr, err);
+    dm_overlay_redraw();
+}
+void dm_menu_dlc_label(char *out, int cap) {
+    int c = atomic_load(&g_dlc_installed_count);
+    if (c > 0) snprintf(out, (size_t)cap, "+%d Installed", c);
+    else snprintf(out, (size_t)cap, "Install");
+}
+void dm_menu_lsfg_label(char *out, int cap) {
+    extern int vk_fg_get_mode(void);
+    extern int vk_fg_status(const char **why);
+    extern int vk_fg_dll_readable(void);
+    int m = vk_fg_get_mode();
+    if (m == 0) { snprintf(out, (size_t)cap, "Off"); return; }
+    const char *base = m >= 2 ? "3x" : "2x";
+    int st = vk_fg_status(NULL);
+    if (!vk_fg_dll_readable()) snprintf(out, (size_t)cap, "%s (Import DLL)", base);
+    else if (st == -1) snprintf(out, (size_t)cap, "%s (Unavail)", base);
+    else if (st == 1) snprintf(out, (size_t)cap, "%s (Active)", base);
+    else snprintf(out, (size_t)cap, "%s", base);
+}
+void dm_menu_lsfg_dll_label(char *out, int cap) {
+    extern int vk_fg_dll_readable(void);
+    snprintf(out, (size_t)cap, "%s", vk_fg_dll_readable() ? "Ready" : "Select");
+}
 int dm_menu_audio_available(void) { return g_audio_menu_method != NULL; }
 AAssetManager *dm_front_assets(void) { return g_act ? g_act->assetManager : NULL; }   // the APK's assets (overlay_theme.c: the gamepad's theme)
 static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -268,6 +317,9 @@ static _Atomic int g_set_grid;   // the layout editor's Snap to grid
 // controller's Home/Menu key open the menu (handle_event); the layout editor shows it darkened. The external screen's gamepad keeps it (externalOverlay)
 static _Atomic int g_menu_btn = 1;
 static _Atomic int g_set_labels = -1;   // a controller's face buttons by their label (1) or their position (0); -1: as env.txt says (pad_labels)
+// One-shot fallback for the reported Sonic Xbox splash A touch; it never changes the persistent face-button map.
+static _Atomic int g_sonic_xbox_intro_a_assist;
+static _Atomic int g_sonic_xbox_intro_a_touch;
 static _Atomic int g_set_scheme;        // 0 = Auto, 1 = Standard, 2 = Classic
 int dm_overlay_scheme(void) { return atomic_load(&g_set_scheme); }
 int dm_overlay_legacy_controls(void);
@@ -287,8 +339,10 @@ static void graphics_diagnostics_start(void) {
     snprintf(path, sizeof path, "%s/fps-timing.tsv", g_root);
     setenv("DM_NVN_TSV", path, 1);
     setenv("DM_NVN_TSV_CALLS", "0", 1);
-    setenv("DM_SLOWFRAME", "1", 1);
+    // The TSV already stores every frame; avoid one synchronous log write per dropped frame.
+    unsetenv("DM_SLOWFRAME");
     setenv("DM_VK_SAMP_LOG", "128", 1);
+    setenv("DM_VK_PIPE_LOG", "2", 0);
     setenv("DM_VK_LOG_UPLOADS", "1", 1);
     setenv("DM_VK_LOG_SPARSE", "1", 1);
     setenv("DM_VK_MEM_DIAG", "1", 1);
@@ -556,7 +610,7 @@ void dm_driver_label(char *out, int cap) {
     }
     pthread_mutex_unlock(&g_drv_mu);
 }
-static void graphics_settings_apply(int apply_live) {
+static void graphics_settings_apply(void) {
     int ri = atomic_load(&g_set_resolution), si = atomic_load(&g_set_render_scale);
     if (ri < 0 || ri >= 6) ri = 0;
     if (si < 0 || si >= 3) si = 2;
@@ -567,7 +621,6 @@ static void graphics_settings_apply(int apply_live) {
     snprintf(value, sizeof value, "%d", width); setenv("DM_GAME_RENDER_WIDTH", value, 1);
     snprintf(value, sizeof value, "%d", height); setenv("DM_GAME_RENDER_HEIGHT", value, 1);
     setenv("DM_RENDER_SCALE", RENDER_SCALE_VALUES[si], 1); // retained for other games' frame-step scale state
-    if (apply_live) dm_game_render_patch(width, height);
     LOG("[graphics] internal view %dx%d (%dp × %.2f), output scale unchanged", width, height, GAME_RENDER_HEIGHTS[ri], scale);
 }
 static const char *const FSR_SHARP_VALUES[3] = {"0", "0.45", "0.85"};
@@ -588,10 +641,14 @@ static void graphics_fsr_init(int fsr_setting) {
     } else if (env_sharp && *env_sharp) {
         float s = strtof(env_sharp, NULL);
         atomic_store(&g_set_fsr, s <= 0.0f ? 0 : s >= 0.65f ? 2 : 1);
+    } else if (env_cas && atoi(env_cas)) {
+        // An explicit environment opt-in keeps the renderer's default sharpness.
+        atomic_store(&g_set_fsr, 1);
     } else {
-        long max_mhz = sxsg_cpu_max_mhz();
-        int def_on = (max_mhz > 0 && max_mhz < 2600) ? 1 : 0;
-        graphics_fsr_apply(def_on);
+        // CAS sharpening adds a presentation pass (five or twelve texture taps).
+        // A low CPU clock does not show that the GPU needs sharpening; on Mali G57,
+        // the issue #13 report saw most texture artifacts disappear with CAS off.
+        graphics_fsr_apply(0);
     }
 }
 extern void vk_tex_set_quality(int preset) __attribute__((weak));
@@ -605,6 +662,15 @@ static void graphics_quality_apply(int preset, int apply_live) {
     if (apply_live) dm_game_quality_patch(p);
     LOG("[graphics] graphics preset: %s", q_names[p]);
 }
+static int sxsg_auto_tier(void) {
+    uint64_t ram_mb = sxsg_sys_ram_mb();
+    long cpu_mhz = sxsg_cpu_max_mhz();
+    int mali = is_mali_device();
+    int xclipse = is_xclipse_device();
+    if ((ram_mb > 0 && ram_mb <= 4608ull) || (cpu_mhz > 0 && cpu_mhz < 2300)) return 0;
+    if (mali || xclipse || (ram_mb > 0 && ram_mb <= 6656ull) || (cpu_mhz > 0 && cpu_mhz < 2900)) return 1;
+    return 2;
+}
 static void graphics_quality_init(int quality_setting) {
     const char *env_q = getenv("DM_SXS_QUALITY");
     if (quality_setting >= 0) {
@@ -615,15 +681,16 @@ static void graphics_quality_init(int quality_setting) {
               : !strcmp(env_q, "high") ? 2 : atoi(env_q);
         graphics_quality_apply(p, 0);
     } else {
-        long max_mhz = sxsg_cpu_max_mhz();
-        int def_preset = (sxsg_sys_ram_mb() <= 4608ull || is_mali_device() || (max_mhz > 0 && max_mhz < 2600)) ? 0
-                       : is_xclipse_device() ? 1
-                       : (max_mhz > 0 && max_mhz < 3150) ? 1
-                       : 2;
-        graphics_quality_apply(def_preset, 0);
+        int tier = sxsg_auto_tier();
+        graphics_quality_apply(tier, 0);
+        LOG("[graphics] auto quality tier %d (RAM=%llu MB, CPU=%ld MHz, GPU=%s)",
+            tier, (unsigned long long)sxsg_sys_ram_mb(), sxsg_cpu_max_mhz(),
+            is_mali_device() ? "Mali" : is_xclipse_device() ? "Xclipse" : "Adreno/Other");
     }
 }
+static int pad_style(void);
 static int pad_labels(void);
+int dm_program_index(void);
 static void settings_save(void);
 static void settings_load(void) {
     const char *env_driver = getenv("DM_VK_DRIVER");
@@ -650,21 +717,20 @@ static void settings_load(void) {
     char custom_setting[512] = "";
     char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[600];
     if (!f) {
-        long max_mhz = sxsg_cpu_max_mhz();
-        if (sxsg_sys_ram_mb() <= 4608ull || is_mali_device()) atomic_store(&g_set_resolution, 3);
-        else if (is_xclipse_device() || (max_mhz > 0 && max_mhz < 2600)) atomic_store(&g_set_resolution, 2);
         if (env_driver && env_driver[0] == '/' && access(env_driver, R_OK) == 0 && has_adrenotools)
             graphics_driver_select(1, env_driver, NULL);
         else
             graphics_driver_apply(atomic_load(&g_turnip_allowed));
         driver_scan_all();
+        atomic_store(&g_set_resolution, sxsg_auto_tier() == 0 ? 2 : 1);
         graphics_fsr_init(-1);
         graphics_quality_init(-1);
-        graphics_settings_apply(0);
+        graphics_settings_apply();
     } else {
     while (fgets(line, sizeof line, f)) { int v; if (sscanf(line, "overlay=%d", &v) == 1) atomic_store(&g_set_overlay, v != 0); else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
         else if (sscanf(line, "graphics_diagnostics=%d", &v) == 1) atomic_store(&g_graphics_diagnostics, v == 1);
+        else if (sscanf(line, "lsfg_mode=%d", &v) == 1) { extern void vk_fg_set_mode(int); vk_fg_set_mode(v); }
         else if (sscanf(line, "target_fps=%d", &v) == 1) {
             for (int i = 1; i < 4; i++) if (v == TARGET_FPS[i]) {
                 atomic_store(&g_target_fps, i);
@@ -698,7 +764,7 @@ static void settings_load(void) {
         else if (sscanf(line, "resolution=%d", &v) == 1 && v >= 0 && v < 6) res_setting = v;
         else if (sscanf(line, "opacity=%d", &v) == 1) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
-        else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v != 0);
+        else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, (v >= 0 && v <= 2) ? v : (v != 0));
         else if (sscanf(line, "scheme=%d", &v) == 1) atomic_store(&g_set_scheme, v % 3);
         else if (!strncmp(line, "ui=", 3)) {   // ui=<layout>,<control>,<x>,<y>,<size>[,<hidden>]: x, y in 1/10000 of the window (-1 the layout's place), size in 1/1000
             char lay[16], name[32]; int x, y, z, hid = 0, l, i;
@@ -713,11 +779,7 @@ static void settings_load(void) {
     }
     fclose(f);
     if (res_setting >= 0) atomic_store(&g_set_resolution, res_setting);
-    else {
-        long max_mhz = sxsg_cpu_max_mhz();
-        if (sxsg_sys_ram_mb() <= 4608ull || is_mali_device()) atomic_store(&g_set_resolution, 3);
-        else if (is_xclipse_device() || (max_mhz > 0 && max_mhz < 2600)) atomic_store(&g_set_resolution, 2);
-    }
+    else atomic_store(&g_set_resolution, sxsg_auto_tier() == 0 ? 2 : 1);
     if (driver_setting == 1 && custom_setting[0] && access(custom_setting, R_OK) == 0 && has_adrenotools)
         graphics_driver_select(1, custom_setting, NULL);
     else if (driver_setting < 0 && env_driver && env_driver[0] == '/' && access(env_driver, R_OK) == 0 && has_adrenotools)
@@ -727,9 +789,23 @@ static void settings_load(void) {
     driver_scan_all();
     graphics_fsr_init(fsr_setting);
     graphics_quality_init(graphics_setting >= 0 ? graphics_setting : legacy_quality >= 0 ? (legacy_quality ? 1 : 2) : -1);
-    graphics_settings_apply(0);
+    graphics_settings_apply();
     }
-    setenv("DM_PAD_LABEL", pad_labels() ? "1" : "0", 1);
+    {
+        extern int vk_fg_get_mode(void);
+        int fg_mode = vk_fg_get_mode();
+        if (fg_mode > 0) {
+            int t = atomic_load(&g_target_fps);
+            int base_hz = (t == 1) ? 30 : (t == 2) ? 60 : (t == 3) ? 120 : 0;
+            int mult = fg_mode >= 2 ? 3 : 2;
+            int eff_hz = base_hz > 0 ? base_hz * mult : (mult == 3 ? 120 : 60);
+            if (eff_hz > 120) eff_hz = 120;
+            atomic_store(&g_want_display_hz, eff_hz);
+            setenv("DM_PRESENT_HZ", eff_hz >= 120 ? "120" : "60", 1);
+        }
+    }
+    setenv("DM_PAD_LABEL", pad_style() == 2 ? "2" : pad_style() == 1 ? "1" : "0", 1);
+    atomic_store(&g_sonic_xbox_intro_a_assist, (dm_program_index() == 1 && pad_labels()) ? 4 : 0);
 
     const char *active_drv = getenv("DM_VK_DRIVER");
     if (active_drv && *active_drv) {
@@ -765,6 +841,7 @@ static void settings_save(void) {
     pthread_mutex_unlock(&g_drv_mu);
     fprintf(f, "fsr=%d\n", atomic_load(&g_set_fsr));
     fprintf(f, "graphics=%d\n", atomic_load(&g_set_quality));
+    { extern int vk_fg_get_mode(void); fprintf(f, "lsfg_mode=%d\n", vk_fg_get_mode()); }
     int target = atomic_load(&g_target_fps);
     if (target) fprintf(f, "target_fps=%d\n", TARGET_FPS[target]);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
@@ -901,10 +978,11 @@ JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalInput(JNIEnv *env,
 // the slot when the device goes. The touch gamepad, shaking and the game's rumble stay player 1's. DM_PAD_MERGE=1: every controller is player 1, as before
 static uint64_t g_btn[DM_PLAYERS]; static float g_ax[DM_PLAYERS][8]; static int g_pad_used;   // per player: lx ly rx ry lt rt hatx haty
 static pad_slots g_slots; static int g_pad_merge = -1;
-static struct { int id; char key[64]; } g_dev_key[16]; static int g_ndev_key;   // each controller's descriptor (its name when it has none), from pad_watch
+static struct { int id, style; char key[64]; } g_dev_key[16]; static int g_ndev_key;   // each controller's descriptor (its name when it has none), from pad_watch
+static _Atomic int g_auto_pad_dev = -1;
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots, the keys and the per-player state: the input thread and pad_watch
 static int jx(JNIEnv *E) { if (!(*E)->ExceptionCheck(E)) return 0; (*E)->ExceptionClear(E); return 1; }
-static JavaVM *g_vm; static jclass g_in_cls; static jmethodID g_in_get, g_in_desc, g_in_name, g_in_src, g_in_virt;   // InputDevice for the input thread (input_thread attaches it)
+static JavaVM *g_vm; static jclass g_in_cls; static jmethodID g_in_get, g_in_desc, g_in_name, g_in_src, g_in_virt, g_in_ven;   // InputDevice for the input thread (input_thread attaches it)
 static void pad_key_now(int id, char *out, size_t n) {   // input thread: a controller's descriptor (its name when it has none) before pad_watch learns it; "" when unknown
     JNIEnv *E = NULL; out[0] = 0;
     if (!g_vm || !g_in_cls || (*g_vm)->GetEnv(g_vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) return;
@@ -927,24 +1005,39 @@ static int pad_dev_kind(int id) {
     (*E)->DeleteLocalRef(E, d);
     return bad ? -2 : !virt && ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK);
 }
-// Nintendo vs Xbox face-button labels in the pause menu's Face buttons row (settings.txt labels=, kept per device; or DM_PAD_LABEL=1 / DM_PAD_XBOX=1).
-// Positional Xbox mapping keeps bottom=DM_BTN_B (Jump + Xbox Confirm), right=DM_BTN_A (Slide + Xbox Cancel), left=DM_BTN_Y (Homing), top=DM_BTN_X (Spear) for touch and controllers.
-static int pad_labels(void) {
-    int s = atomic_load(&g_set_labels); if (s >= 0) return s != 0;
+// Nintendo (0) vs Xbox (1) vs PlayStation (2) face-button mode in the pause menu (settings.txt labels=).
+static int pad_style(void) {
+    int s = atomic_load(&g_set_labels); if (s >= 0 && s <= 2) return s;
     static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX"); on = e && atoi(e) != 0; }
+    if (on < 0) {
+        const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX");
+        int v = e ? atoi(e) : 0;
+        on = (v == 2) ? 2 : (v != 0) ? 1 : 0;
+    }
     return on;
 }
-int dm_overlay_xbox_layout(void) { return pad_labels(); }
+static int pad_labels(void) { return pad_style() != 0; }
+int dm_overlay_pad_style(void) { return pad_style(); }
+int dm_overlay_xbox_layout(void) { return pad_style() == 1; }
+void dm_menu_pad_label(char *out, int cap) {
+    int st = pad_style();
+    snprintf(out, (size_t)cap, "%s", st == 2 ? "PlayStation" : st == 1 ? "Xbox" : "Nintendo");
+}
+// A/B and X/Y stay in the native physical positions: Shadow's West=Homing/Interact
+// and North=Chaos Spear already match Xbox X/Y and PlayStation Square/Triangle.
 int dm_overlay_swap_abxy(void) { return 0; }
+int dm_program_index(void);
+int dm_overlay_swap_xy(void) { return 0; }
 static uint64_t key_bit(int32_t k) {
+    uint64_t bit;
     switch (k) {
-    case AKEYCODE_BUTTON_A: return DM_BTN_B; case AKEYCODE_BUTTON_B: return DM_BTN_A; case AKEYCODE_BUTTON_X: return DM_BTN_Y; case AKEYCODE_BUTTON_Y: return DM_BTN_X;
-    case AKEYCODE_BUTTON_L1: return DM_BTN_L; case AKEYCODE_BUTTON_R1: return DM_BTN_R; case AKEYCODE_BUTTON_L2: return DM_BTN_ZL; case AKEYCODE_BUTTON_R2: return DM_BTN_ZR;
-    case AKEYCODE_BUTTON_THUMBL: return DM_BTN_LS; case AKEYCODE_BUTTON_THUMBR: return DM_BTN_RS; case AKEYCODE_BUTTON_START: return DM_BTN_PLUS; case AKEYCODE_BUTTON_SELECT: return DM_BTN_MINUS;
-    case AKEYCODE_DPAD_UP: return DM_BTN_UP; case AKEYCODE_DPAD_DOWN: return DM_BTN_DOWN; case AKEYCODE_DPAD_LEFT: return DM_BTN_LEFT; case AKEYCODE_DPAD_RIGHT: return DM_BTN_RIGHT;
-    default: return 0;
+    case AKEYCODE_BUTTON_A: bit = DM_BTN_B; break; case AKEYCODE_BUTTON_B: bit = DM_BTN_A; break; case AKEYCODE_BUTTON_X: bit = DM_BTN_Y; break; case AKEYCODE_BUTTON_Y: bit = DM_BTN_X; break;
+    case AKEYCODE_BUTTON_L1: bit = DM_BTN_L; break; case AKEYCODE_BUTTON_R1: bit = DM_BTN_R; break; case AKEYCODE_BUTTON_L2: bit = DM_BTN_ZL; break; case AKEYCODE_BUTTON_R2: bit = DM_BTN_ZR; break;
+    case AKEYCODE_BUTTON_THUMBL: bit = DM_BTN_LS; break; case AKEYCODE_BUTTON_THUMBR: bit = DM_BTN_RS; break; case AKEYCODE_BUTTON_START: bit = DM_BTN_PLUS; break; case AKEYCODE_BUTTON_SELECT: bit = DM_BTN_MINUS; break;
+    case AKEYCODE_DPAD_UP: bit = DM_BTN_UP; break; case AKEYCODE_DPAD_DOWN: bit = DM_BTN_DOWN; break; case AKEYCODE_DPAD_LEFT: bit = DM_BTN_LEFT; break; case AKEYCODE_DPAD_RIGHT: bit = DM_BTN_RIGHT; break;
+    default: bit = 0; break;
     }
+    return ov_xbox_swap_xy_bits(bit);
 }
 static int32_t axis(float v) { if (v > -0.12f && v < 0.12f) return 0; return (int32_t)(v * DM_STICK_MAX); }
 static uint64_t g_shake_btn;   // DM_BTN_SHAKE while the device is being shaken (below); input thread only
@@ -960,7 +1053,26 @@ static uint64_t pad_axis_buttons(const float axes[8]) {
 }
 static void pad_publish(int p) {   // caller holds g_slot_mu
     uint64_t b = g_btn[p] | (p ? 0 : g_shake_btn) | pad_axis_buttons(g_ax[p]);
-    dm_pad_set_player(p, b, axis(g_ax[p][0]), -axis(g_ax[p][1]), axis(g_ax[p][2]), -axis(g_ax[p][3]));   // Android's y grows downward, the Switch's upward
+    int32_t lx = axis(g_ax[p][0]), ly = -axis(g_ax[p][1]), rx = axis(g_ax[p][2]), ry = -axis(g_ax[p][3]);
+    if (p == 0 && dm_program_index() == 1 && pad_labels()) {
+        static uint64_t prev_b;
+        uint64_t down_b = b & ~prev_b;
+        prev_b = b;
+        if ((b & ~DM_BTN_B) || lx || ly || rx || ry) {
+            atomic_store(&g_sonic_xbox_intro_a_assist, 0);
+        } else if (down_b & DM_BTN_B) {
+            int rem = atomic_load(&g_sonic_xbox_intro_a_assist);
+            if (rem > 0) {
+                atomic_compare_exchange_strong(&g_sonic_xbox_intro_a_assist, &rem, rem - 1);
+                atomic_store(&g_sonic_xbox_intro_a_touch, 1);
+            }
+        }
+        if (atomic_load(&g_sonic_xbox_intro_a_touch)) {
+            if (b & DM_BTN_B) b |= DM_BTN_PLUS;
+            else atomic_store(&g_sonic_xbox_intro_a_touch, 0);
+        }
+    }
+    dm_pad_set_player(p, b, lx, ly, rx, ry);   // Android's y grows downward, the Switch's upward
 }
 static const void *pad_owner(int id) { return (const void *)((uintptr_t)(uint32_t)id + 1); }   // the slot table's key for a device id (never null)
 // Devices that sent input and hold no slot, so the input thread asks Java about each once: st 0, not a controller as pad_watch counts one (a keyboard's or a
@@ -996,15 +1108,91 @@ static int pad_player(int id, int32_t src, int take) {
     LOG("[input] controller (device %d) is player %d (npad %#x)", id, p + 1, dm_player_npad(p));
     return p;
 }
-static void pad_learn(int id, const char *key) {   // pad_watch: a controller's descriptor, kept for when it takes a slot (and on the slot it holds already)
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+static int pad_detect_style(int vendor_id, const char *name) {
+    if (vendor_id == 0x054c ||
+        ci_contains(name, "dualsense") || ci_contains(name, "dualshock") ||
+        ci_contains(name, "playstation") || ci_contains(name, "wireless controller") ||
+        ci_contains(name, "sixaxis") || ci_contains(name, "ps5") ||
+        ci_contains(name, "ps4") || ci_contains(name, "ps3")) {
+        return 2;
+    }
+    if (vendor_id == 0x057e ||
+        ci_contains(name, "nintendo") || ci_contains(name, "joy-con") ||
+        ci_contains(name, "joycon") || ci_contains(name, "pro controller") ||
+        ci_contains(name, "switch") || ci_contains(name, "famicom")) {
+        return 0;
+    }
+    return 1;
+}
+static int pad_dev_style_now(int id) {
+    pthread_mutex_lock(&g_slot_mu);
+    for (int i = 0; i < g_ndev_key; i++) {
+        if (g_dev_key[i].id == id && g_dev_key[i].style >= 0) {
+            int st = g_dev_key[i].style;
+            pthread_mutex_unlock(&g_slot_mu);
+            return st;
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    JNIEnv *E = NULL;
+    if (!g_vm || !g_in_cls || !g_in_get || (*g_vm)->GetEnv(g_vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) return -1;
+    jobject d = (*E)->CallStaticObjectMethod(E, g_in_cls, g_in_get, id);
+    if (jx(E) || !d) return -1;
+    jint ven = g_in_ven ? (*E)->CallIntMethod(E, d, g_in_ven) : 0; jx(E);
+    jstring s = g_in_name ? (*E)->CallObjectMethod(E, d, g_in_name) : NULL;
+    const char *nm = (!jx(E) && s) ? (*E)->GetStringUTFChars(E, s, NULL) : NULL;
+    int st = pad_detect_style((int)ven, nm ? nm : "");
+    if (nm) (*E)->ReleaseStringUTFChars(E, s, nm);
+    if (s) (*E)->DeleteLocalRef(E, s);
+    (*E)->DeleteLocalRef(E, d);
+    return st;
+}
+static int pad_apply_style(int next, int save_to_disk, const char *reason) {
+    if (next < 0 || next > 2) return -1;
+    if (dm_game_pad_layout_patch(next != 0) >= 0) {
+        extern __attribute__((weak)) void vk_tex_pad_layout_changed(void);
+        atomic_store(&g_set_labels, next);
+        setenv("DM_PAD_LABEL", next == 2 ? "2" : next == 1 ? "1" : "0", 1);
+        if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
+        atomic_store(&g_sonic_xbox_intro_a_assist, (dm_program_index() == 1 && next != 0) ? 4 : 0);
+        atomic_store(&g_sonic_xbox_intro_a_touch, 0);
+        atomic_fetch_add(&g_cust_ver, 1);
+        if (save_to_disk) settings_save();
+        dm_overlay_redraw();
+        LOG("[input] switched face-button layout to %s (%s)",
+            next == 2 ? "PlayStation" : next == 1 ? "Xbox" : "Nintendo", reason ? reason : "manual");
+        return 1;
+    }
+    LOG("[input] kept %s face-button setting because the game rejected the layout patch",
+        pad_style() == 2 ? "PlayStation" : pad_style() == 1 ? "Xbox" : "Nintendo");
+    return -1;
+}
+static void pad_learn(int id, const char *key, int style) {   // pad_watch: a controller's descriptor, kept for when it takes a slot (and on the slot it holds already)
     pthread_mutex_lock(&g_slot_mu);
     int i = 0; while (i < g_ndev_key && g_dev_key[i].id != id) i++;
     if (i == 16) { memmove(g_dev_key, g_dev_key + 1, 15 * sizeof *g_dev_key); i = 15; } else if (i == g_ndev_key) g_ndev_key++;
-    g_dev_key[i].id = id; snprintf(g_dev_key[i].key, sizeof g_dev_key[i].key, "%s", key);
+    g_dev_key[i].id = id; g_dev_key[i].style = style; snprintf(g_dev_key[i].key, sizeof g_dev_key[i].key, "%s", key);
     int p = pad_slot_of(&g_slots, pad_owner(id)); if (p >= 0) snprintf(g_slots.last[p], sizeof g_slots.last[p], "%s", key);
     pthread_mutex_unlock(&g_slot_mu);
 }
 static void pad_gone(int id) {   // pad_watch: the device went; its player is free, with nothing left pressed, and a controller refused for want of a player may take it
+    if (id == atomic_load(&g_auto_pad_dev)) atomic_store(&g_auto_pad_dev, -1);
     pthread_mutex_lock(&g_slot_mu);
     int p = pad_slot_free(&g_slots, pad_owner(id));
     for (int i = 0; i < g_nnoslot; ) if (g_noslot[i].id == id) g_noslot[i] = g_noslot[--g_nnoslot]; else { if (p >= 0 && g_noslot[i].st == 2) g_noslot[i].st = 1; i++; }
@@ -1024,7 +1212,7 @@ static _Atomic uint64_t g_touch_btn;   // the overlay buttons held, cleared by t
 static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 // A system input device can report itself as an active controller (issues #22, #210). The saved choice must still work, and the menu must stay reachable.
 int dm_overlay_visible(void) {
-    if (atomic_load(&g_set_overlay)) return 1;
+    if (atomic_load(&g_set_overlay) && atomic_load(&g_overlay)) return 1;
     return atomic_load(&g_menu_btn) ? 2 : 0;
 }
 int dm_overlay_layout(void) {   // the phone's layout in a window at least OV_PHONE_ASPECT wide for its height (overlay_layout.h)
@@ -1056,7 +1244,7 @@ int64_t dm_overlay_pressed(int ctl, uint64_t bit) {
     if (OV_CTLS[ctl].kind == OV_BUTTON) {
         bit = OV_CTLS[ctl].btn;
         if (bit == DM_BTN_ZR && dm_overlay_legacy_touch()) bit = DM_BTN_Y;
-        else bit = ov_xbox_swap_bits(bit);
+        else bit = ov_xbox_swap_xy_bits(bit);
     }
     return bit && bit < 1u << 16 ? atomic_load(&g_press_t[__builtin_ctzll(bit)]) : 0;
 }
@@ -1129,6 +1317,38 @@ static void menu_drag(const ov_ctl *m, float x, float y, float W, float H) {   /
 // ---- controllers attached: InputDevice's list, read once a second through JNI (a code-less NativeActivity has no InputManager listener). A device counts
 // when it is a gamepad or a joystick and not virtual (the tablet's own keys, touch screen and pen are neither), and once it has sent input: Xiaomi phones
 // keep a system device "uinput-xiaomi" attached for good that says it is a gamepad (issues #22, #210). The count controls vibration routing.
+// Read the rotated log once on a background thread. ExecuteProgram switches
+// processes, so the latest package exit alone need not belong to this log.
+static char g_log_dir[512];
+static void previous_exit_log(JNIEnv *env) {
+    char path[720], line[128];
+    snprintf(path, sizeof path, "%s/log.prev.txt", g_log_dir);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    int pid = 0;
+    long long started = 0;
+    int parsed = fgets(line, sizeof line, fp) &&
+        sscanf(line, "[dm] [session] pid=%d started_ms=%lld", &pid, &started) == 2;
+    fclose(fp);
+    if (!parsed || pid <= 0 || started <= 0 || !g_act || !g_act->clazz) return;
+    jclass cls = (*env)->GetObjectClass(env, g_act->clazz);
+    if (jx(env) || !cls) return;
+    jmethodID method = (*env)->GetMethodID(env, cls, "previousGameExit", "(IJ)Ljava/lang/String;");
+    if (!jx(env) && method) {
+        jstring info = (*env)->CallObjectMethod(env, g_act->clazz, method, (jint)pid, (jlong)started);
+        if (!jx(env) && info) {
+            const char *text = (*env)->GetStringUTFChars(env, info, NULL);
+            if (text) {
+                LOG("[previous-exit] pid=%d %s", pid, text);
+                (*env)->ReleaseStringUTFChars(env, info, text);
+            }
+            jx(env);
+            (*env)->DeleteLocalRef(env, info);
+        }
+    }
+    (*env)->DeleteLocalRef(env, cls);
+}
+
 // When the last used controller goes, the overlay can return and vibration returns to the phone ----
 static void *pad_watch(void *a) {
     JavaVM *vm = a; JNIEnv *E; pthread_setname_np(pthread_self(), "padwatch");
@@ -1136,6 +1356,7 @@ static void *pad_watch(void *a) {
     extern __attribute__((weak)) void dm_perf_guest_thread(void);
     if (dm_perf_guest_thread) dm_perf_guest_thread();
     if ((*vm)->AttachCurrentThread(vm, &E, NULL) != JNI_OK) { LOG("[RED] [input] cannot attach to the Java VM: attached controllers are not watched"); return NULL; }
+    previous_exit_log(E);
     jclass cID = (*E)->FindClass(E, "android/view/InputDevice");
     jmethodID mIds = cID ? (*E)->GetStaticMethodID(E, cID, "getDeviceIds", "()[I") : NULL, mGet = cID ? (*E)->GetStaticMethodID(E, cID, "getDevice", "(I)Landroid/view/InputDevice;") : NULL;
     jmethodID mSrc = cID ? (*E)->GetMethodID(E, cID, "getSources", "()I") : NULL, mVirt = cID ? (*E)->GetMethodID(E, cID, "isVirtual", "()Z") : NULL;
@@ -1176,7 +1397,7 @@ static void *pad_watch(void *a) {
                         jint ven = (*E)->CallIntMethod(E, d, mVen), prod = (*E)->CallIntMethod(E, d, mProd); jx(E);
                         LOG("[input] controller attached: %s (device %d, sources 0x%x, %04x:%04x)", nm ? nm : "?", v[i], src, ven, prod);
                         jstring ds = mDesc ? (*E)->CallObjectMethod(E, d, mDesc) : NULL; const char *dk = !jx(E) && ds ? (*E)->GetStringUTFChars(E, ds, NULL) : NULL;
-                        pad_learn(v[i], dk && *dk ? dk : nm ? nm : "");
+                        pad_learn(v[i], dk && *dk ? dk : nm ? nm : "", pad_detect_style((int)ven, nm ? nm : ""));
                         if (dk) (*E)->ReleaseStringUTFChars(E, ds, dk);
                         if (ds) (*E)->DeleteLocalRef(E, ds);
                         if (nm) (*E)->ReleaseStringUTFChars(E, s, nm);
@@ -1194,7 +1415,7 @@ static void *pad_watch(void *a) {
         }
         for (int k = 0; k < np; k++) { int still = 0; for (int i = 0; i < n; i++) still |= ids[i] == prev[k]; if (!still) { LOG("[input] controller detached (device %d)", prev[k]); pad_gone(prev[k]); } }
         if (atomic_exchange(&g_pads, nu) && !nu) {   // the last one went: the device's motor for rumble
-            atomic_store(&g_overlay, 1); dm_haptics_android_device(-1);
+            atomic_store(&g_overlay, 1); dm_haptics_android_device(-1); dm_overlay_redraw();
             LOG("[input] no controller in use: vibration returns to the phone");
         }
         memcpy(prev, ids, sizeof ids); memcpy(used, on, sizeof on); np = n;
@@ -1571,6 +1792,28 @@ static void menu_audio(void) {
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); LOG("[menu] audio selection is unavailable"); }
     if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
 }
+static void front_sync_display_hz(void) {
+    extern int vk_fg_get_mode(void);
+    int t = atomic_load(&g_target_fps);
+    int base_hz = (t == 1) ? 30 : (t == 2) ? 60 : (t == 3) ? 120 : 0;
+    int fg_mode = vk_fg_get_mode();
+    int mult = fg_mode >= 2 ? 3 : fg_mode == 1 ? 2 : 1;
+    int eff_hz = base_hz > 0 ? base_hz * mult : (mult > 1 ? (mult == 3 ? 120 : 60) : 0);
+    if (eff_hz > 120) eff_hz = 120;
+    atomic_store(&g_want_display_hz, eff_hz);
+    if (eff_hz > 0) {
+        char buf[16]; snprintf(buf, sizeof buf, "%d", eff_hz);
+        setenv("DM_PRESENT_HZ", buf, 1);
+        dm_perf_window(dm_front_window(), (double)eff_hz);
+        front_apply_display_mode_ui(g_act, eff_hz);
+        front_call_game_activity_fps(g_act, (float)eff_hz);
+    } else {
+        unsetenv("DM_PRESENT_HZ");
+        dm_perf_window(dm_front_window(), 60.0);
+        front_apply_display_mode_ui(g_act, 0);
+        front_call_game_activity_fps(g_act, 60.0f);
+    }
+}
 static void menu_do(int item) {
     if (item == OVM_OVERLAY) { atomic_store(&g_set_overlay, !atomic_load(&g_set_overlay)); atomic_store(&g_overlay, 1); settings_save(); }
     else if (item == OVM_RUMBLE) { int on = !atomic_load(&g_set_rumble); atomic_store(&g_set_rumble, on); dm_haptics_android_set(on); settings_save(); }
@@ -1597,6 +1840,7 @@ static void menu_do(int item) {
             front_call_game_activity_fps(g_act, (float)(t == 3 ? 120 : 60));
             setenv("DM_FPS_CEILING", "0", 1);
             setenv("DM_ADAPTIVE_FPS", "0", 1);
+            front_sync_display_hz();
         } else {
             atomic_store(&g_want_display_hz, 0);
             unsetenv("DM_PRESENT_HZ");
@@ -1608,29 +1852,24 @@ static void menu_do(int item) {
             unsetenv("DM_ADAPTIVE_FPS");
             dm_game_fps_patch(0);
             nvn_present_config(-1, 0);   // re-read the default host pacing on the next present
-            dm_perf_window(dm_front_window(), 60.0);
-            front_call_game_activity_fps(g_act, 60.0f);
+            front_sync_display_hz();
         }
         settings_save();
     }
     else if (item == OVM_SCALE) {
         int sc = (atomic_load(&g_set_render_scale) + 1) % 3;
         atomic_store(&g_set_render_scale, sc);
-        graphics_settings_apply(1);
         settings_save();
+        LOG("[graphics] 3D scale saved; restart required");
     }
     else if (item == OVM_DRIVER) {
         if (!atomic_load(&g_adrenotools_present)) LOG("[graphics] libadrenotools is unavailable in this APK; system driver remains selected");
         else { dm_haptics_android_tap(); dp_open(); return; }
     }
-    else if (item == OVM_MODE) { static const int next_res[6] = {5, 2, 3, 4, 0, 1}; int cur = atomic_load(&g_set_resolution); atomic_store(&g_set_resolution, next_res[(cur >= 0 && cur < 6) ? cur : 0]); graphics_settings_apply(1); settings_save(); }
+    else if (item == OVM_MODE) { static const int next_res[6] = {5, 2, 3, 4, 0, 1}; int cur = atomic_load(&g_set_resolution); atomic_store(&g_set_resolution, next_res[(cur >= 0 && cur < 6) ? cur : 0]); settings_save(); LOG("[graphics] resolution saved; restart required"); }
     else if (item == OVM_PAD) {
-        int nx = !pad_labels();
-        atomic_store(&g_set_labels, nx);
-        setenv("DM_PAD_LABEL", nx ? "1" : "0", 1);
-        dm_game_pad_layout_patch(nx);
-        atomic_fetch_add(&g_cust_ver, 1);
-        settings_save();
+        int next = (pad_style() + 1) % 3;
+        pad_apply_style(next, 1, "menu");
     }
     else if (item == OVM_SCHEME) { atomic_store(&g_set_scheme, (atomic_load(&g_set_scheme) + 1) % 3); settings_save(); }
     else if (item == OVM_TAB) { menu_tab(atomic_load(&g_menu_tab) + 1); return; }
@@ -1639,6 +1878,10 @@ static void menu_do(int item) {
     else if (item == OVM_EXPORT) { if (atomic_load(&g_sv_st) == OVX_BUSY) return; save_export(); }
     else if (item == OVM_IMPORT) { dm_haptics_android_tap(); sp_open(); return; }
     else if (item == OVM_AUDIO) { menu_audio(); }
+    else if (item == OVM_UPDATE) { menu_call_activity_void(g_update_picker_method, "Update picker"); }
+    else if (item == OVM_DLC) { menu_call_activity_void(g_dlc_picker_method, "DLC picker"); }
+    else if (item == OVM_LSFG) { extern int vk_fg_get_mode(void); extern void vk_fg_set_mode(int); vk_fg_set_mode((vk_fg_get_mode() + 1) % 3); front_sync_display_hz(); settings_save(); }
+    else if (item == OVM_LSFG_DLL) { menu_call_activity_void(g_lsfg_picker_method, "Lossless.dll picker"); }
     if (item >= 0 && item < OVM_N) dm_haptics_android_tap();
     if (item == OVM_RESUME) menu_close(); else dm_overlay_redraw();
 }
@@ -2191,11 +2434,30 @@ static void touch_event(AInputEvent *e) {
     }
     uint64_t previous = atomic_exchange(&g_touch_btn, btn);
     uint64_t down = btn & ~previous, up = previous & ~btn; int64_t now = mono_ns();
+    uint64_t game_btn = btn;
+    if (dm_program_index() == 1 && pad_labels()) {
+        if ((btn & ~DM_BTN_B) || lx || ly || rx || ry) {
+            atomic_store(&g_sonic_xbox_intro_a_assist, 0);
+        } else if (down & DM_BTN_B) {
+            int rem = atomic_load(&g_sonic_xbox_intro_a_assist);
+            if (rem > 0) {
+                atomic_compare_exchange_strong(&g_sonic_xbox_intro_a_assist, &rem, rem - 1);
+                atomic_store(&g_sonic_xbox_intro_a_touch, 1);
+                LOG("[input] routed Sonic intro A touch with PLUS");
+            }
+        }
+        if (atomic_load(&g_sonic_xbox_intro_a_touch)) {
+            if (btn & DM_BTN_B) game_btn |= DM_BTN_PLUS;
+            else atomic_store(&g_sonic_xbox_intro_a_touch, 0);
+        }
+    } else {
+        atomic_store(&g_sonic_xbox_intro_a_touch, 0);
+    }
     for (int b = 0; b < 16; b++) { if (down >> b & 1) atomic_store(&g_press_t[b], now); else if (up >> b & 1) atomic_store(&g_press_t[b], 0); }
     if (down) dm_haptics_android_tap();   // a tick for each button (or d-pad direction) the finger reaches
     for (int s = 0; s < 2; s++) for (int a = 0; a < 2; a++) atomic_store(&g_knob[s][a], (int)(kn[s][a] * 10000));
     for (int s = 0; s < 2; s++) if (!held[s]) atomic_store(&g_stick_t[s], 0); else if (!atomic_load(&g_stick_t[s])) atomic_store(&g_stick_t[s], now);
-    dm_input_set(btn, lx, ly, rx, ry);
+    dm_input_set(game_btn, lx, ly, rx, ry);
     dm_touch_set(t, n);
     if (open) menu_open(-1);
 }
@@ -2205,8 +2467,13 @@ static void pad_mark_used(int32_t device, int p) {   // p: the player its input 
     // The touch gamepad and the game's rumble are player 1's as the game sees it: player 1's own input, and in a one-player game every player's, which hle_hid.c merges into
     // player 1 (dm_player_seen_as). Another player's input (or a controller's with no player) leaves them as they are: after player 1's controller went, player 1 plays on
     // touch, and player 2's presses used to hide those controls (PR #238 review)
-    if (dm_player_seen_as(p) != 0) return;
-    atomic_store(&g_overlay, 0);
+    if (p < 0 || dm_player_seen_as(p) != 0) return;
+    if (atomic_exchange(&g_overlay, 0)) dm_overlay_redraw();
+    if (device >= 0 && device != atomic_load(&g_auto_pad_dev)) {
+        atomic_store(&g_auto_pad_dev, device);
+        int st = pad_dev_style_now(device);
+        if (st >= 0 && st != pad_style()) pad_apply_style(st, 0, "auto-detected controller");
+    }
     dm_haptics_android_device(device);   // the game's rumble goes to player 1's controller
 }
 static int handle_event(AInputEvent *e) {
@@ -2254,6 +2521,10 @@ static int handle_event(AInputEvent *e) {
             AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0), AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0),
             AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0), AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0),
         };
+        if (axes[2] == 0 && axes[3] == 0) {
+            axes[2] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RX, 0);
+            axes[3] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RY, 0);
+        }
         if (axes[4] == 0) axes[4] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0);
         if (axes[5] == 0) axes[5] = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0);
         // Idle reports still release game inputs, but only a mapped axis outside its dead zone takes over from touch, or takes a player.
@@ -2409,6 +2680,7 @@ static void *input_thread(void *a) {
             g_in_name = (*E)->GetMethodID(E, c, "getName", "()Ljava/lang/String;"); jx(E);
             g_in_src = (*E)->GetMethodID(E, c, "getSources", "()I"); jx(E);   // pad_dev_kind: without these the event's source decides
             g_in_virt = (*E)->GetMethodID(E, c, "isVirtual", "()Z"); jx(E);
+            g_in_ven = (*E)->GetMethodID(E, c, "getVendorId", "()I"); jx(E);
             if (g_in_get && g_in_name) g_in_cls = (*E)->NewGlobalRef(E, c);
             (*E)->DeleteLocalRef(E, c);
         }
@@ -2566,7 +2838,7 @@ static uint64_t sxsg_sys_ram_mb(void) {
 #endif
     return 8192ull;
 }
-static char g_log_dir[512];
+
 
 static int front_external_media_dir(ANativeActivity *act, char *out, size_t cap) {
     if (!act || !act->env || !act->clazz || !out || cap == 0) return 0;
@@ -2629,6 +2901,32 @@ static int front_external_media_dir(ANativeActivity *act, char *out, size_t cap)
     return ok;
 }
 
+// 1: selected app-owned game path, 0: configured storage unavailable,
+// -1: Java hook absent (other NativeActivity builds retain their old root).
+static int front_game_data_root(ANativeActivity *act, char *out, size_t cap) {
+    JNIEnv *env = act->env;
+    if (!env || !act->clazz || !out || !cap) return -1;
+    jclass cls = (*env)->GetObjectClass(env, act->clazz);
+    if (!cls) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return -1; }
+    jmethodID method = (*env)->GetMethodID(env, cls, "gameDataPath", "()Ljava/lang/String;");
+    if (!method || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return -1;
+    }
+    jstring path = (jstring)(*env)->CallObjectMethod(env, act->clazz, method);
+    int ok = 0;
+    if (!(*env)->ExceptionCheck(env) && path) {
+        const char *utf = (*env)->GetStringUTFChars(env, path, NULL);
+        if (utf) { size_t n = strlen(utf); if (n && n < cap) { memcpy(out, utf, n + 1); ok = 1; }
+                   (*env)->ReleaseStringUTFChars(env, path, utf); }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (path) (*env)->DeleteLocalRef(env, path);
+    (*env)->DeleteLocalRef(env, cls);
+    return ok;
+}
+
 __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_t saved_size) {
     (void)saved; (void)saved_size;
     g_act = act;
@@ -2645,10 +2943,24 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_audio_menu_method = NULL; }
         g_driver_picker_method = (*env)->GetMethodID(env, activity_class, "openDriverPicker", "()V");
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_driver_picker_method = NULL; }
+        g_update_picker_method = (*env)->GetMethodID(env, activity_class, "openUpdatePicker", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_update_picker_method = NULL; }
+        g_dlc_picker_method = (*env)->GetMethodID(env, activity_class, "openDlcPicker", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_dlc_picker_method = NULL; }
+        g_lsfg_picker_method = (*env)->GetMethodID(env, activity_class, "openLsfgPicker", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_lsfg_picker_method = NULL; }
     }
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
     snprintf(g_internal_dir, sizeof g_internal_dir, "%s", act->internalDataPath ? act->internalDataPath : "");
-    snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
+    int root_result = front_game_data_root(act, g_root, sizeof g_root);
+    if (root_result == 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "dmhost", "Selected game storage is unavailable");
+        started = 0;
+        ANativeActivity_finish(act);
+        return;
+    }
+    if (root_result < 0)
+        snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
     if (!front_external_media_dir(act, g_log_dir, sizeof g_log_dir) || access(g_log_dir, W_OK | X_OK) != 0)
         snprintf(g_log_dir, sizeof g_log_dir, "%s", g_root);
     char p[700]; char prev[720];
@@ -2661,7 +2973,12 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         if (!freopen(p, "w", stderr)) __android_log_print(ANDROID_LOG_ERROR, "dmhost", "cannot write %s", p);
     }
     setvbuf(stderr, NULL, _IOLBF, 0);
+    struct timespec session_time = {0};
+    clock_gettime(CLOCK_REALTIME, &session_time);
+    LOG("[session] pid=%d started_ms=%lld", (int)getpid(),
+        (long long)session_time.tv_sec * 1000 + session_time.tv_nsec / 1000000);
     setenv("DM_ROOT", g_root, 1);
+    { char aoc_dir[1024]; snprintf(aoc_dir, sizeof aoc_dir, "%s/aoc", g_root); setenv("DM_AOC_DIR", aoc_dir, 0); }
     snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
     snprintf(p, sizeof p, "%s/save", act->internalDataPath); mkdir(p, 0700); setenv("DM_SAVE", p, 0);
     snprintf(p, sizeof p, "%s/temp", act->internalDataPath); mkdir(p, 0700); setenv("DM_TEMP", p, 0);
@@ -2674,7 +2991,8 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         setenv("DM_VK_ZEROCOPY_LAZY", "1", 0);
         setenv("DM_VK_LRZ_TOUCH", "0", 0);
         setenv("DM_VK_SETSPLIT", "1", 0);
-        setenv("DM_VK_FAST_CLEAR", "1", 0);
+        // Resolve the default after Vulkan selects the physical device; Android EGL properties can be missing or stale.
+        if (!getenv("DM_VK_FAST_CLEAR")) setenv("DM_VK_FAST_CLEAR", "auto", 0);
         setenv("DM_VK_DROP_UNUSED_DEP", "1", 0);
         setenv("DM_VK_ORDER_KEEP", "1", 0);
         setenv("DM_VK_NARROW_OP_BARRIER", "1", 0);
@@ -2682,6 +3000,8 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         setenv("DM_VK_FDZ", "0", 0);
         setenv("DM_VK_BC_DRAW", "2", 0);
         setenv("DM_ADAPTIVE_FPS", "0", 0);
+        // SXSG keeps the selected/game frame rate; temperature-based pacing is opt-in for other profiles.
+        setenv("DM_THERMAL_PACE", "0", 1);
         setenv("DM_NVN_CPU_TEX2D_FIRST_USE", "1", 0);
         setenv("DM_GPU_TURBO", "0", 0);
         setenv("DM_PIN_REPLAY", "perf", 0);
@@ -2693,6 +3013,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         setenv("DM_SXS_FAST_AO", "1", 0);
         if (sxsg_sys_ram_mb() <= 4608ull) {
             setenv("DM_VK_SWAP_IMAGES", "2", 0);
+            setenv("DM_VK_SUB_SLOTS", "3", 0);   // fewer in-flight Vulkan submissions on 4 GB devices
             setenv("DM_VK_PQ_MAX", "1", 0);
             setenv("DM_VK_MEMLOG", "10", 0);
         } else {
@@ -2756,8 +3077,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           long max_mhz = sxsg_cpu_max_mhz();
           int low_clock = max_mhz > 0 && max_mhz < 2600;
           if (g_program_index == 1) {
-              // Sonic Generations (HE1 forward renderer): relax scalar fragment math cleanly to FP16.
-              setenv("DM_VK_FP16", "1", 0);
+              // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs and Mali,
+              // while flagship Adreno (e.g. 8 Elite Gen 5, Issue #11) keeps FP32 for crisp DOF/CoC/velocity passes.
+              setenv("DM_VK_FP16", (low_clock || is_mali_device()) ? "1" : "0", 0);
               // Sonic Generations: 15-worker-thread engine + 2-texture NVN swapchain.
               // Short spin handoff on flagship SoCs avoids futex stalls without overheating; mid/low SoCs sleep at once.
               setenv("DM_SVC_SPIN", low_clock ? "0" : "1", 0);

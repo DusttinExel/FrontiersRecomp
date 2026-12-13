@@ -62,6 +62,11 @@ DM_LAN_TRACE	str		debug	start	hle_ldn.c hle_socket.c	with `DM_LAN=1`: every `nn:
 DM_LINK_VTICK	str		debug,ios	?	nvn_mtl.m	
 DM_LOADHASH	str		debug	?	loader.c	
 DM_LONGFRAME	str		debug	?	hle_nvn.c	
+DM_LSFG	bool	0	profile	live	lsfg_present.c	Lossless Scaling frame generation: 1 = on (requires Lossless.dll)
+DM_LSFG_DLL	str		app	live	lsfg_present.c	path to user-supplied Lossless.dll for LSFG shaders
+DM_LSFG_FLOW	int	75	profile	live	lsfg_present.c	LSFG optical-flow resolution scale in percent (25..100)
+DM_LSFG_MULT	int	2	profile	live	lsfg_present.c	LSFG frame multiplier (2 or 3)
+DM_LSFG_REFRESH_CAP	bool	1	debug	live	lsfg_present.c	cap LSFG generated frames to fit display refresh rate
 DM_MEMSTAT	str		debug,ios	?	memstat.m	
 DM_MEMSTAT_DUMP	int		debug,ios	?	memstat.m	
 DM_MEM_CAP_GB	str		debug	?	hle_nvn.c	
@@ -315,7 +320,7 @@ DM_VK_PASS_SPLIT	int	0	profile	?	gfx_vk_exec.c	split a pass into command buffers
 DM_VK_PASS_SPLIT_DEPTH	hex		debug	?	gfx_vk_exec.c	
 DM_VK_PASS_TIMES	bool		debug	start	gfx_vk_core.c	GPU timestamps around every pass; the per-frame line lists the costliest passes. Disturbs Adreno's binning: compare runs only
 DM_VK_PERSIST_DESC	bool	1	profile	live	gfx_vk_exec.c	1 = cache eligible descriptor sets across submissions in a persistent pool ring (0 = submission-local only)
-DM_VK_PIPE_LOG	str		debug	start	gfx_vk_exec.c	one log line per pipeline built (first 600), and the polygon-state lines (cull, front face, origin, the Vulkan values; one per combination, at most 16): shaders, topology, cull/front, depth and stencil state, colour formats, blend, attribute and binding counts. Compare the lines of a wrong material 
+DM_VK_PIPE_LOG	str		debug	start	gfx_vk_exec.c	one log line per pipeline built (first 600, mode 2 includes physical vertex formats, offsets, strides and divisors), and the polygon-state lines (cull, front face, origin, the Vulkan values; one per combination, at most 16): shaders, topology, cull/front, depth and stencil state, colour formats, blend, attribute and binding counts. Compare the lines of a wrong material 
 DM_VK_PIXEL_HISTORY	str		debug	live	gfx_vk_exec.c	Default off. For matching single-sample B10G11R11 target 0, record one pixel's colour/depth after each logical draw or clear in `pixel_history.tsv`, at most 4096 events. Includes shader keys, vertex/index buffers, vertex UBO addresses, depth/bias/scissor/viewport state and packed source words. A sin
 DM_VK_POOL_CACHED	bool		debug	start	gfx_vk_core.c	opt into host-visible cached memory for copied pools only; default off. Allocation/map/bind failure falls back to coherent memory, except device loss. Non-coherent pools flush initial uploads whole and incremental uploads over one atom-aligned interval spanning changed blocks; after GPU completion, 
 DM_VK_POOL_READBACK_RANGES	bool		debug	start	gfx_vk_core.c	default off; narrow cached-pool completion merges to tracked transfers only when the submission has no writable/unknown shader descriptors, transform feedback or texture-to-guest writes. Uncertain submissions retain full merging and whole-mapping invalidation. Eligible submissions invalidate one ato
@@ -333,6 +338,8 @@ DM_VK_PROF_SLOW	bool		debug	live	gfx_vk_exec.c	a submission whose replay took ov
 DM_VK_PROF_TID	bool		debug	start	gfx_vk_exec.c	sample that thread of the process instead of the replay thread, and append the raw samples (leaf pc, lr, six frame-chain returns) to the file. **Host threads only: sampling Xenoblade Chronicles 3's render thread crashed the game in its own code** (use `DM_NVN_ASYNC=1` to profile the replay on a host
 DM_VK_QUIRK_GS_SPLIT	bool		debug	start	gfx_vk_quirks.c	force the gs_split quirk row (gfx_vk_quirks.c): 1 lets profiles' geometry-shader splits run on a GPU other than Adreno, 0 stops them
 DM_VK_QUIRK_LRZ_TOUCH	bool		debug	start	gfx_vk_quirks.c	force the lrz_touch quirk row (gfx_vk_quirks.c): the default of DM_VK_LRZ_TOUCH (on for Adreno)
+DM_VK_QUIRK_MALI_SHADOW_MRT_GBUF_ENCODE	bool		debug	start	gfx_vk_quirks.c	keep original G-buffer encoding for Shadow pixel shader 4f17add66262207a on Arm Mali, including Vulkan 1.1 with unknown driverID (Issues #14/#15)
+DM_VK_QUIRK_MALI_UBO_DYN_COMP	bool		debug	start	gfx_vk_quirks.c	rewrite dynamic Uniform vector-component OpAccessChain loads into vec4 load + static select on Arm Mali proprietary drivers (Issues #7/#10/#13/#14/#15/#21)
 DM_VK_RD_TOUCH	bool		debug	live	gfx_vk_exec.c	no transfer read of the memory a run of rasterizer-discard draws wrote, where the run ends: Xenoblade Chronicles 3's grass then flickers (whole blades black in some frames: the G-buffer's grass cards, depth EQUAL against the pre-pass, meet sway records not yet written)
 DM_VK_RP	bool		debug	start	gfx_vk_exec.c	dynamic rendering instead of cached `VkRenderPass` objects with imageless framebuffers (Adreno's `vkCmdBeginRendering` cost about 40 µs a pass)
 DM_VK_SAMP_LOG	bool		debug	live	gfx_vk_exec.c gfx_vk_tex.c	log the next n sampler registrations (ID, LOD range, wrap, aniso, compare, border, present, thread) and each submission's start, in time order with the replay's lines
@@ -350,6 +357,7 @@ DM_VK_SUBGROUP_ONE_LANE	bool		debug	start	gfx_vk_shader.c	no shader module is re
 DM_VK_SUBGROUP_PIN	int		debug	start	gfx_vk_core.c	game pipelines' fragment and compute stages run at that subgroup size (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`), where the device's `requiredSubgroupSizeStages` allows it; a compute workgroup larger than `maxComputeWorkgroupSubgroups` such subgroups keeps the driver's size. Off by defa
 DM_VK_SUBMIT_SPLIT	bool		debug	live	gfx_vk_core.c	don't submit the pieces early
 DM_VK_SWAP_IMAGES	int		profile	start	gfx_vk_present.c	minimum Vulkan swapchain images requested (2..8; 3 lowers FIFO input latency vs default 4)
+DM_VK_SUB_SLOTS	int		profile	start	gfx_vk_core.c	maximum Vulkan submissions in flight (low-memory profiles may use 3 instead of the default 4 or 8)
 DM_VK_SYNC_PRESENT	str		debug	start	gfx_vk_present.c	present on the game thread instead of the present thread
 DM_VK_TEXBIND	str		debug	start	gfx_vk_exec.c	once per matching pipeline, a log line for every texture the draw has bound (stage, slot, ID, size, NVN format, levels, pool and offset). `all`: every draw that samples something, one group per pixel shader
 DM_VK_TEXBIND_DUMP	int		debug	start	gfx_vk_exec.c	writes the storage of that group's first mipmapped texture (`all`: the first 6 slots) as the GPU has it, block-linear, to `$DM_ROOT/texbind_<vs>_<fs>_s<slot>.bin`; the log line beside it has the dimensions and format to deswizzle it offline

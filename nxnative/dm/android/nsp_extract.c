@@ -787,8 +787,21 @@ typedef struct {
 } bktr_entry_t;
 
 typedef struct {
+    uint64_t virt_off;
+    uint64_t phys_off;
+    uint32_t source;
+} bktr_reloc_entry_t;
+
+typedef struct {
+    uint64_t offset;
+    uint32_t generation;
+} bktr_sub_entry_t;
+
+typedef struct romfs_src_s {
     int nsp_fd;
     uint64_t nca_file_off;
+    uint64_t sec_rel_off;
+    uint64_t l5_off;
     uint64_t data_base;     // NCA-relative offset of IVFC L5 (0 of RomFS virtual space)
     uint64_t ivfc_l5_size;
     uint8_t ctr_hi[8];
@@ -802,12 +815,21 @@ typedef struct {
     uint8_t *cache_buf;
     size_t cache_len;
     size_t cache_cap;
+
+    int is_patch;
+    struct romfs_src_s *base_src;
+    uint32_t num_reloc;
+    bktr_reloc_entry_t *reloc;
+    uint32_t num_sub;
+    bktr_sub_entry_t *sub;
 } romfs_src_t;
 
 static void romfs_src_free(romfs_src_t *s) {
     if (!s) return;
     free(s->entries);
     free(s->cache_buf);
+    free(s->reloc);
+    free(s->sub);
     memset(s, 0, sizeof(*s));
 }
 
@@ -859,6 +881,8 @@ static int romfs_src_init(
     }
     uint64_t l5_off = rd64(fs_hdr + 0x18 + 5 * 24);
     uint64_t l5_sz  = rd64(fs_hdr + 0x18 + 5 * 24 + 8);
+    s->sec_rel_off = sec_rel_off;
+    s->l5_off = l5_off;
     s->data_base = sec_rel_off + l5_off;
     s->ivfc_l5_size = l5_sz;
 
@@ -935,7 +959,245 @@ static uint32_t bktr_find_entry(const romfs_src_t *s, uint64_t virt_off) {
     return lo;
 }
 
+static uint32_t bktr_find_reloc(const romfs_src_t *s, uint64_t sec_off) {
+    uint32_t lo = 0, hi = s->num_reloc;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->reloc[mid].virt_off <= sec_off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static uint32_t bktr_find_sub(const romfs_src_t *s, uint64_t off) {
+    uint32_t lo = 0, hi = s->num_sub;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->sub[mid].offset <= off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int romfs_patch_touches(const romfs_src_t *s, uint64_t virt_off, uint64_t size) {
+    if (!s || !s->is_patch || !s->reloc || s->num_reloc == 0 || size == 0) return 1;
+    uint64_t a = s->l5_off + virt_off;
+    uint64_t b = a + size;
+    uint32_t i = bktr_find_reloc(s, a);
+    while (i < s->num_reloc && s->reloc[i].virt_off < b) {
+        if (s->reloc[i].source != 0) return 1;
+        i++;
+    }
+    return 0;
+}
+
+static int romfs_src_init_patch(
+    romfs_src_t *s,
+    romfs_src_t *base_src,
+    int nsp_fd,
+    uint64_t nca_file_off,
+    uint64_t sec_rel_off,
+    const uint8_t fs_hdr[0x200],
+    const aes128_ctx_t *aes_ctr,
+    char *err,
+    size_t err_cap) {
+    memset(s, 0, sizeof(*s));
+    s->nsp_fd = nsp_fd;
+    s->nca_file_off = nca_file_off;
+    s->sec_rel_off = sec_rel_off;
+    s->encrypted = 1;
+    s->aes_ctr = *aes_ctr;
+    s->base_src = base_src;
+    s->is_patch = 1;
+    for (int k = 0; k < 8; k++) s->ctr_hi[k] = fs_hdr[0x147 - k];
+    s->cache_idx = UINT32_MAX;
+
+    if (memcmp(fs_hdr + 0x08, "IVFC", 4) != 0) {
+        set_err(err, err_cap, "Missing IVFC header in update NCA.");
+        return -1;
+    }
+    uint32_t num_levels = rd32(fs_hdr + 0x14);
+    if (num_levels < 6) {
+        set_err(err, err_cap, "Invalid IVFC level count (%u) in update NCA.", num_levels);
+        return -1;
+    }
+    s->l5_off = rd64(fs_hdr + 0x18 + 5 * 24);
+    s->ivfc_l5_size = rd64(fs_hdr + 0x18 + 5 * 24 + 8);
+    s->data_base = sec_rel_off + s->l5_off;
+
+    uint64_t reloc_off = rd64(fs_hdr + 0x100);
+    uint64_t reloc_sz  = rd64(fs_hdr + 0x108);
+    uint64_t sub_off   = rd64(fs_hdr + 0x120);
+    uint64_t sub_sz    = rd64(fs_hdr + 0x128);
+    if (reloc_sz == 0 || memcmp(fs_hdr + 0x110, "BKTR", 4) != 0 ||
+        sub_sz == 0 || memcmp(fs_hdr + 0x130, "BKTR", 4) != 0) {
+        set_err(err, err_cap, "Missing BKTR relocation/subsection table in update NCA.");
+        return -1;
+    }
+
+    // Read SubSection table first (needed to decrypt Relocation table? No, BKTR metadata itself uses gen=0 / base ctr_hi)
+    uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
+    if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR subsection header."); return -1; }
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                         sec_rel_off + sub_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
+        free(hdr_node);
+        return -1;
+    }
+    uint32_t sub_nodes = rd32(hdr_node + 4);
+    uint64_t sub_total_sz = rd64(hdr_node + 8);
+    if (sub_nodes == 0 || sub_nodes > 2046 || (uint64_t)(sub_nodes + 1) * BKTR_NODE_SZ > sub_sz) {
+        free(hdr_node);
+        set_err(err, err_cap, "Unsupported BKTR subsection table (nodes=%u).", sub_nodes);
+        return -1;
+    }
+    size_t sub_bytes = (size_t)sub_nodes * BKTR_NODE_SZ;
+    uint8_t *sub_buf = malloc(sub_bytes);
+    if (!sub_buf) { free(hdr_node); set_err(err, err_cap, "Out of memory for BKTR subsection nodes."); return -1; }
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                         sec_rel_off + sub_off + BKTR_NODE_SZ, sub_buf, sub_bytes, err, err_cap) != 0) {
+        free(sub_buf); free(hdr_node);
+        return -1;
+    }
+    uint32_t max_sub = sub_nodes * ((BKTR_NODE_SZ - 16) / 16);
+    s->sub = malloc((size_t)(max_sub + 1) * sizeof(bktr_sub_entry_t));
+    if (!s->sub) { free(sub_buf); free(hdr_node); set_err(err, err_cap, "Out of memory for BKTR subsection entries."); return -1; }
+    uint32_t nsub = 0;
+    for (uint32_t ni = 0; ni < sub_nodes; ni++) {
+        const uint8_t *nb = sub_buf + (size_t)ni * BKTR_NODE_SZ;
+        uint32_t ecnt = rd32(nb + 4);
+        if (ecnt > (BKTR_NODE_SZ - 16) / 16) {
+            free(sub_buf); free(hdr_node); romfs_src_free(s);
+            set_err(err, err_cap, "Corrupted BKTR subsection node.");
+            return -1;
+        }
+        const uint8_t *ep = nb + 16;
+        for (uint32_t ei = 0; ei < ecnt; ei++, ep += 16) {
+            s->sub[nsub].offset = rd64(ep + 0);
+            s->sub[nsub].generation = rd32(ep + 12);
+            nsub++;
+        }
+    }
+    s->sub[nsub].offset = sub_total_sz ? sub_total_sz : UINT64_MAX;
+    s->sub[nsub].generation = 0;
+    s->num_sub = nsub;
+    free(sub_buf);
+
+    // Read Relocation table
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                         sec_rel_off + reloc_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
+        free(hdr_node); romfs_src_free(s);
+        return -1;
+    }
+    uint32_t rel_nodes = rd32(hdr_node + 4);
+    uint64_t rel_total_sz = rd64(hdr_node + 8);
+    if (rel_nodes == 0 || rel_nodes > 2046 || (uint64_t)(rel_nodes + 1) * BKTR_NODE_SZ > reloc_sz) {
+        free(hdr_node); romfs_src_free(s);
+        set_err(err, err_cap, "Unsupported BKTR relocation table (nodes=%u).", rel_nodes);
+        return -1;
+    }
+    size_t rel_bytes = (size_t)rel_nodes * BKTR_NODE_SZ;
+    uint8_t *rel_buf = malloc(rel_bytes);
+    if (!rel_buf) { free(hdr_node); romfs_src_free(s); set_err(err, err_cap, "Out of memory for BKTR relocation nodes."); return -1; }
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                         sec_rel_off + reloc_off + BKTR_NODE_SZ, rel_buf, rel_bytes, err, err_cap) != 0) {
+        free(rel_buf); free(hdr_node); romfs_src_free(s);
+        return -1;
+    }
+    uint32_t max_rel = rel_nodes * ((BKTR_NODE_SZ - 16) / 20);
+    s->reloc = malloc((size_t)(max_rel + 1) * sizeof(bktr_reloc_entry_t));
+    if (!s->reloc) { free(rel_buf); free(hdr_node); romfs_src_free(s); set_err(err, err_cap, "Out of memory for BKTR relocation entries."); return -1; }
+    uint32_t nrel = 0;
+    for (uint32_t ni = 0; ni < rel_nodes; ni++) {
+        const uint8_t *nb = rel_buf + (size_t)ni * BKTR_NODE_SZ;
+        uint32_t ecnt = rd32(nb + 4);
+        if (ecnt > (BKTR_NODE_SZ - 16) / 20) {
+            free(rel_buf); free(hdr_node); romfs_src_free(s);
+            set_err(err, err_cap, "Corrupted BKTR relocation node.");
+            return -1;
+        }
+        const uint8_t *ep = nb + 16;
+        for (uint32_t ei = 0; ei < ecnt; ei++, ep += 20) {
+            s->reloc[nrel].virt_off = rd64(ep + 0);
+            s->reloc[nrel].phys_off = rd64(ep + 8);
+            s->reloc[nrel].source   = rd32(ep + 16);
+            nrel++;
+        }
+    }
+    s->reloc[nrel].virt_off = rel_total_sz ? rel_total_sz : (s->l5_off + s->ivfc_l5_size);
+    s->reloc[nrel].phys_off = 0;
+    s->reloc[nrel].source = 0;
+    s->num_reloc = nrel;
+    free(rel_buf);
+    free(hdr_node);
+    if (nsub == 0 || nrel == 0) {
+        romfs_src_free(s);
+        set_err(err, err_cap, "Empty BKTR tables in update NCA.");
+        return -1;
+    }
+    return 0;
+}
+
 static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t len, char *err, size_t err_cap) {
+    if (s->is_patch) {
+        size_t done = 0;
+        while (done < len) {
+            uint64_t sec_cur = s->l5_off + virt_off + done;
+            uint32_t ridx = bktr_find_reloc(s, sec_cur);
+            const bktr_reloc_entry_t *re = &s->reloc[ridx];
+            uint64_t next_virt = s->reloc[ridx + 1].virt_off;
+            if (sec_cur < re->virt_off || sec_cur >= next_virt) {
+                set_err(err, err_cap, "BKTR relocation out of range at %" PRIu64 ".", sec_cur);
+                return -1;
+            }
+            size_t take = (size_t)(next_virt - sec_cur);
+            if (take > len - done) take = len - done;
+            uint64_t phys = re->phys_off + (sec_cur - re->virt_off);
+            if (re->source == 0) {
+                if (!s->base_src) {
+                    set_err(err, err_cap, "Missing base RomFS for BKTR update.");
+                    return -1;
+                }
+                if (phys >= s->base_src->l5_off) {
+                    if (romfs_read(s->base_src, phys - s->base_src->l5_off, dst + done, take, err, err_cap) != 0) {
+                        return -1;
+                    }
+                } else {
+                    if (nca_read_raw_ctr(s->base_src->nsp_fd, s->base_src->nca_file_off, s->base_src->encrypted,
+                                         &s->base_src->aes_ctr, s->base_src->ctr_hi,
+                                         s->base_src->sec_rel_off + phys, dst + done, take, err, err_cap) != 0) {
+                        return -1;
+                    }
+                }
+            } else {
+                size_t p_done = 0;
+                while (p_done < take) {
+                    uint64_t pcur = phys + p_done;
+                    uint32_t sidx = bktr_find_sub(s, pcur);
+                    const bktr_sub_entry_t *se = &s->sub[sidx];
+                    uint64_t snext = s->sub[sidx + 1].offset;
+                    if (pcur < se->offset || pcur >= snext) {
+                        set_err(err, err_cap, "BKTR subsection out of range at %" PRIu64 ".", pcur);
+                        return -1;
+                    }
+                    size_t stake = (size_t)(snext - pcur);
+                    if (stake > take - p_done) stake = take - p_done;
+                    uint8_t ctr_ex[8];
+                    memcpy(ctr_ex, s->ctr_hi, 8);
+                    ctr_ex[0] = (uint8_t)((se->generation >> 24) & 0xff);
+                    ctr_ex[1] = (uint8_t)((se->generation >> 16) & 0xff);
+                    ctr_ex[2] = (uint8_t)((se->generation >> 8) & 0xff);
+                    ctr_ex[3] = (uint8_t)(se->generation & 0xff);
+                    if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, 1, &s->aes_ctr, ctr_ex,
+                                         s->sec_rel_off + pcur, dst + done + p_done, stake, err, err_cap) != 0) {
+                        return -1;
+                    }
+                    p_done += stake;
+                }
+            }
+            done += take;
+        }
+        return 0;
+    }
     if (!s->is_bktr) {
         return nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
                                 s->data_base + virt_off, dst, len, err, err_cap);
@@ -1199,6 +1461,16 @@ static int extract_romfs_tree(
                     break;
                 }
                 if (pass == 0) {
+                    if (src->is_patch && !romfs_patch_touches(src, data_off + fdata_off, fdata_sz)) {
+                        char fpath[4096];
+                        if (this_rel_len > 0) snprintf(fpath, sizeof(fpath), "%s/%s/%.*s", romfs_dir, rel_buf, (int)fname_len, fname);
+                        else snprintf(fpath, sizeof(fpath), "%s/%.*s", romfs_dir, (int)fname_len, fname);
+                        struct stat fst;
+                        if (stat(fpath, &fst) == 0 && (uint64_t)fst.st_size == fdata_sz) {
+                            foff = next_sib;
+                            continue;
+                        }
+                    }
                     total_files++;
                     total_bytes += fdata_sz;
                 } else {
@@ -1207,6 +1479,15 @@ static int extract_romfs_tree(
                         snprintf(full_rel, sizeof(full_rel), "%s/%.*s", rel_buf, (int)fname_len, fname);
                     } else {
                         snprintf(full_rel, sizeof(full_rel), "%.*s", (int)fname_len, fname);
+                    }
+                    if (src->is_patch && !romfs_patch_touches(src, data_off + fdata_off, fdata_sz)) {
+                        char fpath[4096];
+                        snprintf(fpath, sizeof(fpath), "%s/%s", romfs_dir, full_rel);
+                        struct stat fst;
+                        if (stat(fpath, &fst) == 0 && (uint64_t)fst.st_size == fdata_sz) {
+                            foff = next_sib;
+                            continue;
+                        }
                     }
                     int out_fd = -1;
                     if (!verify_only) {
@@ -1726,4 +2007,392 @@ int dm_nsp_extract(
         .file_hash_ctx = NULL,
     };
     return dm_nsp_extract_ex(nsp_fd, keys_buf, keys_len, sxmp_buf, sxmp_len, out_dir, flags, &cbs, err_buf, err_cap);
+}
+
+int dm_nsp_extract_dlc(
+    int nsp_fd,
+    const uint8_t *keys_buf,
+    size_t keys_len,
+    const char *out_dir,
+    dm_extract_progress_fn cb,
+    void *cb_ctx,
+    char *err_buf,
+    size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (nsp_fd < 0 || !keys_buf || keys_len == 0 || !out_dir || !*out_dir) {
+        set_err(err_buf, err_cap, "Invalid DLC extraction arguments.");
+        return -1;
+    }
+
+    keyset_t ks;
+    if (parse_prod_keys(keys_buf, keys_len, &ks, err_buf, err_cap) != 0) return -1;
+
+    uint8_t *tbl = NULL;
+    uint32_t n_ents = 0, st_sz = 0, stride = 0;
+    uint64_t pfs_data_base = 0;
+    if (open_container_table(nsp_fd, &tbl, &n_ents, &st_sz, &stride, &pfs_data_base, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    const char *st = (const char *)(tbl + (size_t)n_ents * stride);
+
+    tik_entry_t *tiks = calloc(n_ents, sizeof(tik_entry_t));
+    size_t ntiks = 0;
+    if (!tiks) {
+        free(tbl);
+        set_err(err_buf, err_cap, "Out of memory for ticket list.");
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_ents; i++) {
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
+        if (noff >= st_sz) continue;
+        const char *nm = st + noff;
+        size_t maxl = st_sz - noff;
+        size_t nml = strnlen(nm, maxl);
+        if (nml == maxl || nml < 4) continue;
+        if (strcasecmp(nm + nml - 4, ".tik") == 0 && sz >= 0x2c0) {
+            uint8_t t[0x2c0];
+            if (pread_all(nsp_fd, t, sizeof(t), pfs_data_base + off) == 0 && t[0x281] == 0) {
+                memcpy(tiks[ntiks].rights_id, t + 0x2a0, 16);
+                memcpy(tiks[ntiks].enc_title_key, t + 0x180, 16);
+                ntiks++;
+            }
+        }
+    }
+
+    aes128_ctx_t hk1, hk2;
+    aes128_init(&hk1, ks.header_key);
+    aes128_init(&hk2, ks.header_key + 16);
+
+    int n_dlc = 0, saw_any_nca = 0, saw_update = 0;
+    dm_extract_callbacks_t cbs = { .progress_cb = cb, .progress_ctx = cb_ctx };
+
+    for (uint32_t i = 0; i < n_ents; i++) {
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
+        if (noff >= st_sz || sz < 0xC00) continue;
+        const char *nm = st + noff;
+        size_t maxl = st_sz - noff;
+        size_t nml = strnlen(nm, maxl);
+        if (nml == maxl || nml < 4 || strcasecmp(nm + nml - 4, ".nca") != 0) continue;
+
+        uint8_t enc_hdr[0xC00], hdr[0xC00];
+        if (pread_all(nsp_fd, enc_hdr, sizeof(enc_hdr), pfs_data_base + off) != 0) continue;
+        xts_decrypt_sectors(&hk1, &hk2, enc_hdr, hdr, 0xC00 / SECTOR_SIZE, 0);
+        if (memcmp(hdr + 0x200, "NCA3", 4) != 0) {
+            if (memcmp(hdr + 0x200, "NCA2", 4) == 0) {
+                for (int s = 0; s < 4; s++) {
+                    xts_decrypt_sectors(&hk1, &hk2, enc_hdr + 0x400 + s * 0x200, hdr + 0x400 + s * 0x200, 1, 0);
+                }
+            } else {
+                continue;
+            }
+        }
+        saw_any_nca = 1;
+        uint64_t tid = rd64(hdr + 0x210);
+        if (hdr[0x205] == 0 && (tid == TITLE_SHADOW || tid == TITLE_SONIC) && hdr[0x602] == 0 && hdr[0x604] == 4) {
+            saw_update = 1;
+            continue;
+        }
+        if (hdr[0x205] != 5) continue; // ContentType PublicData (DLC)
+        if ((tid & ~0x1fffull) != (TITLE_SHADOW | 0x1000ull)) continue;
+        uint32_t aoc_idx = (uint32_t)(tid & 0xfffull);
+        if (aoc_idx == 0 || aoc_idx > 2000) continue;
+
+        nca_prog_t dlc;
+        memset(&dlc, 0, sizeof(dlc));
+        dlc.found = 1;
+        dlc.file_off = pfs_data_base + off;
+        dlc.size = sz;
+        memcpy(dlc.hdr, hdr, 0xC00);
+        if (decrypt_nca_ctr_key(dlc.hdr, &ks, tiks, ntiks, &dlc.ctr_ctx, err_buf, err_cap) != 0) {
+            free(tiks);
+            free(tbl);
+            return -1;
+        }
+
+        char aoc_dir[1024];
+        snprintf(aoc_dir, sizeof(aoc_dir), "%s/aoc/%u", out_dir, aoc_idx);
+        if (mkdir_p(aoc_dir) != 0) {
+            set_err(err_buf, err_cap, "Failed to create DLC folder: %s", aoc_dir);
+            free(tiks);
+            free(tbl);
+            return -1;
+        }
+
+        const uint8_t *fs0 = dlc.hdr + 0x400;
+        uint32_t sb = rd32(dlc.hdr + 0x240);
+        uint32_t eb = rd32(dlc.hdr + 0x244);
+        if (eb > sb && dlc.hdr[0x402] == 0) {
+            uint8_t enc_type = fs0[0x04];
+            if (enc_type != 1 && enc_type != 3) {
+                set_err(err_buf, err_cap, "Unsupported DLC RomFS encryption (%u).", enc_type);
+                free(tiks);
+                free(tbl);
+                return -1;
+            }
+            romfs_src_t src;
+            if (romfs_src_init(&src, nsp_fd, dlc.file_off, (uint64_t)sb * SECTOR_SIZE,
+                               fs0, &dlc.ctr_ctx, enc_type == 3, err_buf, err_cap) != 0) {
+                free(tiks);
+                free(tbl);
+                return -1;
+            }
+            char stage[64];
+            snprintf(stage, sizeof(stage), "DLC #%u", aoc_idx);
+            int rc = extract_romfs_tree(&src, aoc_dir, 0, stage, 0, &cbs, NULL, NULL, err_buf, err_cap);
+            romfs_src_free(&src);
+            if (rc != 0) {
+                free(tiks);
+                free(tbl);
+                return -1;
+            }
+        }
+        n_dlc++;
+    }
+
+    free(tiks);
+    free(tbl);
+    if (!saw_any_nca) {
+        set_err(err_buf, err_cap, "Failed to decrypt NCA headers. Check header_key in prod.keys.");
+        return -1;
+    }
+    if (n_dlc == 0) {
+        if (saw_update) {
+            set_err(err_buf, err_cap, "Update NSP (BKTR) requires matching v1.0.0 base binary patches and is not supported yet; only DLC .nsp files can be installed here.");
+        } else {
+            set_err(err_buf, err_cap, "No Sonic X Shadow Generations DLC found in this file.");
+        }
+        return -1;
+    }
+    return n_dlc;
+}
+
+static int scan_container_for_progs(
+    int fd,
+    const keyset_t *ks,
+    int want_patch,
+    nca_prog_t progs[2],
+    tik_entry_t **out_tiks,
+    size_t *out_ntiks,
+    int *out_saw_nca,
+    char *err_buf,
+    size_t err_cap) {
+    uint64_t pfs_data_base = 0;
+    uint32_t n_ents = 0, stride = 0, st_sz = 0;
+    uint8_t *tbl = NULL;
+    const char *st = NULL;
+    if (open_container_table(fd, &tbl, &n_ents, &st_sz, &stride, &pfs_data_base, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    st = (const char *)(tbl + (size_t)n_ents * stride);
+    tik_entry_t *tiks = calloc(n_ents ? n_ents : 1, sizeof(tik_entry_t));
+    size_t ntiks = 0;
+    if (!tiks) {
+        free(tbl);
+        set_err(err_buf, err_cap, "Out of memory for ticket list.");
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_ents; i++) {
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
+        if (noff >= st_sz) continue;
+        const char *nm = st + noff;
+        size_t maxl = st_sz - noff;
+        size_t nml = strnlen(nm, maxl);
+        if (nml == maxl || nml < 4) continue;
+        if (strcasecmp(nm + nml - 4, ".tik") == 0 && sz >= 0x2c0) {
+            uint8_t t[0x2c0];
+            if (pread_all(fd, t, sizeof(t), pfs_data_base + off) == 0 && t[0x281] == 0) {
+                memcpy(tiks[ntiks].rights_id, t + 0x2a0, 16);
+                memcpy(tiks[ntiks].enc_title_key, t + 0x180, 16);
+                ntiks++;
+            }
+        }
+    }
+
+    aes128_ctx_t hk1, hk2;
+    aes128_init(&hk1, ks->header_key);
+    aes128_init(&hk2, ks->header_key + 16);
+    int saw = 0;
+
+    for (uint32_t i = 0; i < n_ents; i++) {
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
+        if (noff >= st_sz || sz < 0xC00) continue;
+        const char *nm = st + noff;
+        size_t maxl = st_sz - noff;
+        size_t nml = strnlen(nm, maxl);
+        if (nml == maxl || nml < 4 || strcasecmp(nm + nml - 4, ".nca") != 0) continue;
+
+        uint8_t enc_hdr[0xC00], hdr[0xC00];
+        if (pread_all(fd, enc_hdr, sizeof(enc_hdr), pfs_data_base + off) != 0) continue;
+        xts_decrypt_sectors(&hk1, &hk2, enc_hdr, hdr, 0xC00 / SECTOR_SIZE, 0);
+        if (memcmp(hdr + 0x200, "NCA3", 4) != 0) {
+            if (memcmp(hdr + 0x200, "NCA2", 4) == 0) {
+                for (int s = 0; s < 4; s++) {
+                    xts_decrypt_sectors(&hk1, &hk2, enc_hdr + 0x400 + s * 0x200, hdr + 0x400 + s * 0x200, 1, 0);
+                }
+            } else {
+                continue;
+            }
+        }
+        saw = 1;
+        if (hdr[0x205] != 0) continue; // ContentType Program only
+        uint64_t tid = rd64(hdr + 0x210);
+        int is_bktr_patch = (hdr[0x602] == 0 && hdr[0x604] == 4);
+        int pidx = -1;
+        if (want_patch) {
+            if (!is_bktr_patch) continue;
+            if (tid == (TITLE_SHADOW | 0x800ull) || tid == TITLE_SHADOW) pidx = 0;
+            else if (tid == (TITLE_SONIC | 0x800ull) || tid == TITLE_SONIC) pidx = 1;
+        } else {
+            if (is_bktr_patch) continue;
+            if (tid == TITLE_SHADOW) pidx = 0;
+            else if (tid == TITLE_SONIC) pidx = 1;
+        }
+        if (pidx < 0) continue;
+        if (hdr[0x602] != 0) continue; // Expect RomFS in section 1
+
+        progs[pidx].found = 1;
+        progs[pidx].file_off = pfs_data_base + off;
+        progs[pidx].size = sz;
+        memcpy(progs[pidx].hdr, hdr, 0xC00);
+    }
+
+    free(tbl);
+    *out_tiks = tiks;
+    *out_ntiks = ntiks;
+    *out_saw_nca = saw;
+    return 0;
+}
+
+int dm_nsp_extract_update(
+    int base_fd,
+    int update_fd,
+    const uint8_t *keys_buf,
+    size_t keys_len,
+    const char *out_dir,
+    dm_extract_progress_fn cb,
+    void *cb_ctx,
+    char *err_buf,
+    size_t err_cap) {
+    if (update_fd < 0 || !keys_buf || keys_len == 0 || !out_dir || !*out_dir) {
+        set_err(err_buf, err_cap, "Invalid update extraction arguments.");
+        return -1;
+    }
+
+    keyset_t ks;
+    if (parse_prod_keys(keys_buf, keys_len, &ks, err_buf, err_cap) != 0) return -1;
+
+    nca_prog_t patches[2];
+    memset(patches, 0, sizeof(patches));
+    tik_entry_t *up_tiks = NULL;
+    size_t up_ntiks = 0;
+    int saw_up_nca = 0;
+    if (scan_container_for_progs(update_fd, &ks, 1, patches, &up_tiks, &up_ntiks, &saw_up_nca, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    if (!saw_up_nca) {
+        free(up_tiks);
+        set_err(err_buf, err_cap, "Failed to decrypt NCA headers in update file. Check prod.keys.");
+        return -1;
+    }
+    if (!patches[0].found && !patches[1].found) {
+        free(up_tiks);
+        set_err(err_buf, err_cap, "No Sonic X Shadow Generations update (BKTR) NCA found in this file.");
+        return -1;
+    }
+
+    nca_prog_t bases[2];
+    memset(bases, 0, sizeof(bases));
+    tik_entry_t *base_tiks = NULL;
+    size_t base_ntiks = 0;
+    int base_src_fd = (base_fd >= 0) ? base_fd : update_fd;
+    int saw_base_nca = 0;
+    if (scan_container_for_progs(base_src_fd, &ks, 0, bases, &base_tiks, &base_ntiks, &saw_base_nca, err_buf, err_cap) != 0) {
+        free(up_tiks);
+        return -1;
+    }
+
+    for (int p = 0; p < 2; p++) {
+        if (patches[p].found && !bases[p].found) {
+            free(up_tiks);
+            free(base_tiks);
+            if (base_fd < 0) {
+                set_err(err_buf, err_cap, "Base game .nsp/.xci is required to apply this update.");
+                return -2;
+            }
+            set_err(err_buf, err_cap, "Selected base game file is missing %s NCA.", p == 0 ? "Shadow" : "Sonic");
+            return -1;
+        }
+    }
+
+    dm_extract_callbacks_t cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.progress_cb = cb;
+    cbs.progress_ctx = cb_ctx;
+
+    uint64_t total_updated = 0;
+    for (int p = 0; p < 2; p++) {
+        if (!patches[p].found) continue;
+        if (decrypt_nca_ctr_key(bases[p].hdr, &ks, base_tiks, base_ntiks, &bases[p].ctr_ctx, err_buf, err_cap) != 0 ||
+            decrypt_nca_ctr_key(patches[p].hdr, &ks, up_tiks, up_ntiks, &patches[p].ctr_ctx, err_buf, err_cap) != 0) {
+            free(up_tiks);
+            free(base_tiks);
+            return -1;
+        }
+
+        const uint8_t *bfs1 = bases[p].hdr + 0x600;
+        uint32_t bsb = rd32(bases[p].hdr + 0x250);
+        uint32_t beb = rd32(bases[p].hdr + 0x254);
+        const uint8_t *pfs1 = patches[p].hdr + 0x600;
+        uint32_t psb = rd32(patches[p].hdr + 0x250);
+        uint32_t peb = rd32(patches[p].hdr + 0x254);
+        if (beb <= bsb || peb <= psb) {
+            set_err(err_buf, err_cap, "Missing RomFS section in %s NCA.", p == 0 ? "Shadow" : "Sonic");
+            free(up_tiks);
+            free(base_tiks);
+            return -1;
+        }
+
+        romfs_src_t bsrc, psrc;
+        if (romfs_src_init(&bsrc, base_src_fd, bases[p].file_off, (uint64_t)bsb * SECTOR_SIZE,
+                           bfs1, &bases[p].ctr_ctx, bfs1[0x04] == 3, err_buf, err_cap) != 0) {
+            free(up_tiks);
+            free(base_tiks);
+            return -1;
+        }
+        if (romfs_src_init_patch(&psrc, &bsrc, update_fd, patches[p].file_off, (uint64_t)psb * SECTOR_SIZE,
+                                 pfs1, &patches[p].ctr_ctx, err_buf, err_cap) != 0) {
+            romfs_src_free(&bsrc);
+            free(up_tiks);
+            free(base_tiks);
+            return -1;
+        }
+
+        char romfs_dir[1024];
+        if (p == 0) snprintf(romfs_dir, sizeof(romfs_dir), "%s/RomFS", out_dir);
+        else snprintf(romfs_dir, sizeof(romfs_dir), "%s/program1/RomFS", out_dir);
+
+        uint64_t nfiles = 0;
+        const char *stage = (p == 0) ? "Shadow Update" : "Sonic Update";
+        int rc = extract_romfs_tree(&psrc, romfs_dir, p, stage, 0, &cbs, &nfiles, NULL, err_buf, err_cap);
+        romfs_src_free(&psrc);
+        romfs_src_free(&bsrc);
+        if (rc != 0) {
+            free(up_tiks);
+            free(base_tiks);
+            return -1;
+        }
+        total_updated += nfiles;
+    }
+
+    free(up_tiks);
+    free(base_tiks);
+    return (int)total_updated;
 }

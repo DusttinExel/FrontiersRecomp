@@ -56,7 +56,7 @@ public class Check {
         self.assertNotIn('if (w[i].was[k] && cur == w[i].was[k])', loader_src)
         for site in ('0x01db4c84u', '0x01eb0ee0u', '0x2195040u'):
             self.assertIn(site, loader_src)
-        self.assertLess(loader_src.index('void run_module_inits(void)'), loader_src.index('void dm_game_pad_layout_patch(int xbox)'))
+        self.assertLess(loader_src.index('void run_module_inits(void)'), loader_src.index('int dm_game_pad_layout_patch(int xbox)'))
 
         tex_src = (ROOT / 'nxnative/dm/android/gfx_vk_tex.c').read_text()
         self.assertIn('shadow_xbox_btnimg.bc7.z', tex_src)

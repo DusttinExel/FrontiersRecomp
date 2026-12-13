@@ -1773,7 +1773,7 @@ class TestOpt44LiveQualityPresets(unittest.TestCase):
         self.assertIn('static nvn_hmap g_samp_cache[3]', tex_src)
         self.assertIn('static nvn_hmap g_samp_cache_unclamped[3]', tex_src)
         self.assertIn('__atomic_fetch_add(&g_samp_gen, 1, __ATOMIC_RELEASE)', tex_src)
-        self.assertIn('dm_program_index() == 1 && !p->cmp_mode && !p->reduction && p->minf >= 2 && ci.maxLod >= 2.0f', tex_src)
+        self.assertNotIn('ci.mipLodBias + 1.5f', tex_src)
         # Preserve Shadow Act Select shadow model / repeating sampler maxLod = 0.0f clamp.
         self.assertIn('dm_program_index() == 0 && !unclamped', tex_src)
         self.assertIn('ci.maxLod = 0.0f;', tex_src)
@@ -3228,7 +3228,9 @@ class TestFourGbSurvivalPack(unittest.TestCase):
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
-typedef struct {{ uint8_t dec, dbpp; }} vkfmt_t;
+#include <pthread.h>
+enum {{ VK_FORMAT_R8G8B8A8_SRGB = 43 }};
+typedef struct {{ uint8_t dec, dbpp; int vk; }} vkfmt_t;
 enum {{ N_PPOOL = 4 }};
 static uint64_t g_ram_mb = 8192;
 static uint64_t vk_sys_ram_mb(void) {{ return g_ram_mb; }}
@@ -3245,7 +3247,7 @@ int main(void) {{
     assert(active_ppools() == 4);
 
     // 1. RGBA8 (dbpp=4) 4x4 -> 2x2 box downsample
-    vkfmt_t f4 = {{1, 4}};
+    vkfmt_t f4 = {{1, 4, 0}};
     uint8_t src4[4 * 4 * 4] = {{0}}, dst4[2 * 2 * 4] = {{0}};
     for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {{
         uint8_t *p = &src4[(y * 4 + x) * 4];
@@ -3259,20 +3261,20 @@ int main(void) {{
     assert(qout[0] == 1 && qout[1] == 2 && qout[2] == 3 && qout[3] == 4);
 
     // 2. R8 (dbpp=1) & RG8 (dbpp=2)
-    vkfmt_t f1 = {{5, 1}};
+    vkfmt_t f1 = {{5, 1, 0}};
     uint8_t src1[4 * 4] = {{8, 12, 0, 0, 16, 20, 0, 0, 0}};
     uint8_t dst1[2 * 2] = {{0}};
     vk_bc_downsample_2x(&f1, src1, 4, 4, dst1);
     assert(dst1[0] == 14);
 
-    vkfmt_t f2 = {{7, 2}};
+    vkfmt_t f2 = {{7, 2, 0}};
     uint8_t src2[2 * 2 * 2] = {{10, 20, 30, 40, 50, 60, 70, 80}};
     uint8_t dst2[2] = {{0}};
     vk_bc_downsample_2x(&f2, src2, 2, 2, dst2);
     assert(dst2[0] == 40 && dst2[1] == 50);
 
     // 3. RGBA16F (dbpp=8, BC6H)
-    vkfmt_t f8 = {{9, 8}};
+    vkfmt_t f8 = {{9, 8, 0}};
     uint16_t src8[2 * 2 * 4];
     for (int i = 0; i < 4; i++) {{
         src8[i * 4 + 0] = bc_f2h(1.0f);
@@ -3320,9 +3322,9 @@ class TestCustomDriverAndXboxLayout(unittest.TestCase):
         self.assertIn('int dm_overlay_xbox_layout(void) { return pad_labels(); }', front_src)
         self.assertIn('int dm_overlay_swap_abxy(void) { return 0; }', front_src)
         self.assertNotIn('if (pad_labels()) switch (k)', front_src)
-        self.assertIn('void dm_game_pad_layout_patch(int xbox);', dm_h)
+        self.assertIn('int dm_game_pad_layout_patch(int xbox);', dm_h)
         self.assertIn('dm_game_pad_layout_patch', front_src)
-        self.assertIn('void dm_game_pad_layout_patch(int xbox)', loader_src)
+        self.assertIn('int dm_game_pad_layout_patch(int xbox)', loader_src)
         self.assertIn('0x60d710u', loader_src)
         self.assertIn('0x12197908u', loader_src)
         self.assertIn('0x321a0108u', loader_src)
@@ -3380,6 +3382,7 @@ class TestIssue5AndMaliFixes(unittest.TestCase):
         self.assertEqual([k for k in range(256) if round(float(k) * inv255 * 255.0) != k], [])
         self.assertEqual([k for k in range(256) if round(f16(f16(k) * f16(inv255)) * 255.0) != k], [])
 
+        sonic_dmsv = ROOT / '.work/sxsg-sonic-input/01005EA01C0FC001_build/android/shaders.dmsv'
         dmsv = ROOT / '.work/sxsg-input/01005EA01C0FC000_build/android/shaders.dmsv'
         if not dmsv.is_file():
             self.skipTest('shaders.dmsv not present')
@@ -3394,11 +3397,14 @@ class TestIssue5AndMaliFixes(unittest.TestCase):
 #include <string.h>
 #define DM_GAME_PROGRAM_ID 0x01005EA01C0FC000ull
 #define VKLOG(...) ((void)0)
-static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage);
+static int program_index;
+int dm_program_index(void) {{ return program_index; }}
+void select_program(int value) {{ program_index = value; }}
+static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage, uint64_t key);
 {''}
 {gbuf_fn}
-int run_gbuf_patch(uint32_t *w, uint32_t nw, int stage) {{
-    spv_shadow_gbuf_unorm8(w, nw, stage);
+int run_gbuf_patch(uint32_t *w, uint32_t nw, int stage, uint64_t key) {{
+    spv_shadow_gbuf_unorm8(w, nw, stage, key);
     return 0;
 }}
 '''
@@ -3415,14 +3421,16 @@ libz = ctypes.CDLL('libzstd.so')
 libz.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
 libz.ZSTD_decompress.restype = ctypes.c_size_t
 lib = ctypes.CDLL(sys.argv[1])
-lib.run_gbuf_patch.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+lib.run_gbuf_patch.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint64]
 lib.run_gbuf_patch.restype = ctypes.c_int
 data = open(sys.argv[2], 'rb').read()
 _, _, n = struct.unpack_from('<4sII', data, 0)
 targets = {
     (0x52167611ca6c799e, 1): 'enc',  # Shadow SSSS skin G-buffer FS
     (0x7aed011bf66dfaf1, 1): 'enc',  # RingFalloff_ddpn G-buffer FS
+    (0x0ab2a125d1cbcf5e, 1): 'dec',  # direct material-alpha read in Shadow
     (0x0ac18878bfffc3ea, 5): 'dec',  # tiled_deferred_rendering CS
+    (0xb8615fe92535c6fa, 5): 'dec',  # second tiled_deferred_rendering CS variant
 }
 seen = {}
 for i in range(n):
@@ -3433,18 +3441,98 @@ for i in range(n):
     rc = libz.ZSTD_decompress(buf, spv_size, data[spv_off:spv_off + spv_len], spv_len)
     assert rc == spv_size
     before = struct.unpack(f'<{spv_size // 4}I', buf.raw)
-    lib.run_gbuf_patch(buf, spv_size // 4, stage)
+    lib.select_program(1)
+    lib.run_gbuf_patch(buf, spv_size // 4, stage, key)
+    assert struct.unpack(f'<{spv_size // 4}I', buf.raw) == before, f'{key:#x}: Sonic must not receive the Shadow G-buffer patch'
+    lib.select_program(0)
+    lib.run_gbuf_patch(buf, spv_size // 4, stage, key)
     after = struct.unpack(f'<{spv_size // 4}I', buf.raw)
     diffs = [(idx, a, b) for idx, (a, b) in enumerate(zip(before, after)) if a != b]
     seen[(key, stage)] = diffs
+# These 24 fragment shaders gather four red samples as packed data, not
+# G-buffer alpha. The old broad rewrite changed all four Trunc operations.
+gather_keys = {
+    0x0491ba4fa2e857f5, 0x0c24614f1d11bda0, 0x216c647ee2e14262,
+    0x21b2bed70aecaaf6, 0x250cfc16e6e0cf59, 0x4c9957f0531a122c,
+    0x4d2be23fb4ca24c5, 0x5837edc47b1e9f04, 0x5a70e8b72620f0ac,
+    0x6a40466110c2b0e0, 0x7abd02813d70c6c6, 0x8b4bbd0ead4e26d0,
+    0xa691eca8eb0b142f, 0xa7b84bf055507f70, 0xaa7b950fc6363274,
+    0xaca4da9c68de403f, 0xb202b4525dbbfc3e, 0xb7238b751fa325ee,
+    0xde0f7e50985fad4b, 0xe0b70044cd9d6f0e, 0xe27d01a208660309,
+    0xe4811715c0217a52, 0xe507c90b359260c2, 0xf4db5434b0c338c5,
+}
+found = set()
+for i in range(n):
+    key, stage, off, size, _, _, raw_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+    if key not in gather_keys or stage != 1:
+        continue
+    buf = ctypes.create_string_buffer(raw_size)
+    assert libz.ZSTD_decompress(buf, raw_size, data[off:off + size], size) == raw_size
+    before = struct.unpack(f'<{raw_size // 4}I', buf.raw)
+    trunc_ops = []
+    at = 5
+    while at < len(before):
+        length, op = before[at] >> 16, before[at] & 0xffff
+        assert length and at + length <= len(before)
+        if op == 12 and length == 6 and before[at + 4] == 3:
+            trunc_ops.append(at + 4)
+        at += length
+    assert len(trunc_ops) >= 4
+    lib.select_program(0)
+    lib.run_gbuf_patch(buf, raw_size // 4, stage, key)
+    after = struct.unpack(f'<{raw_size // 4}I', buf.raw)
+    assert all(after[pos] == before[pos] for pos in trunc_ops), f'{key:#x}: unrelated Shadow fragment gather was modified'
+    found.add(key)
+assert found == gather_keys, f'missing gathered-sample shaders: {gather_keys - found}'
+# A real non-deferred compute shader has 16 unrelated Trunc(x*255)
+# operations. Rewriting them would change its own colour packing.
+for i in range(n):
+    key, stage, off, size, _, _, raw_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+    if key != 0x01781001eca3f89c or stage != 5:
+        continue
+    buf = ctypes.create_string_buffer(raw_size)
+    assert libz.ZSTD_decompress(buf, raw_size, data[off:off + size], size) == raw_size
+    before = buf.raw
+    lib.select_program(0)
+    lib.run_gbuf_patch(buf, raw_size // 4, stage, key)
+    assert buf.raw == before, 'unrelated Shadow compute shader was modified'
+    break
+else:
+    raise AssertionError('unrelated Shadow compute shader not found')
 assert set(seen) == set(targets), f'missing {set(targets) - set(seen)}'
 for (k, st), kind in targets.items():
     diffs = seen[(k, st)]
     assert len(diffs) >= 1, f'{k:#x} stage {st}: expected patch, got 0 diffs'
     if kind == 'dec':
         assert all(a == 3 and b == 2 for _, a, b in diffs), f'{k:#x}: unexpected dec diffs {diffs}'
+# Sonic uses Trunc(x*255) to pack integer and fractional components into
+# different channels. Applying Shadow's RoundEven rewrite corrupts that data.
+if len(sys.argv) > 3:
+    data = open(sys.argv[3], 'rb').read()
+    count = struct.unpack_from('<I', data, 8)[0]
+    for i in range(count):
+        key, stage, off, size, _, _, raw_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+        if key != 0x00083d6c349bb891 or stage != 1:
+            continue
+        buf = ctypes.create_string_buffer(raw_size)
+        assert libz.ZSTD_decompress(buf, raw_size, data[off:off + size], size) == raw_size
+        before = buf.raw
+        lib.select_program(1)
+        lib.run_gbuf_patch(buf, raw_size // 4, stage, key)
+        assert buf.raw == before, 'Sonic packing shader was modified'
+        # Its arithmetic no longer matches even under Shadow's more precise
+        # G-buffer recognition; the program check independently protects Sonic.
+        lib.select_program(0)
+        lib.run_gbuf_patch(buf, raw_size // 4, stage, key)
+        assert buf.raw == before, 'Sonic packing is not a G-buffer read'
+        break
+    else:
+        raise AssertionError('Sonic packing shader not found')
 '''
-            res = subprocess.run([sys.executable, '-c', probe, str(so), str(dmsv)], capture_output=True, text=True)
+            args = [sys.executable, '-c', probe, str(so), str(dmsv)]
+            if sonic_dmsv.is_file():
+                args.append(str(sonic_dmsv))
+            res = subprocess.run(args, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_mali_zero_copy_ubwc_and_qualcomm_cb_guards(self):

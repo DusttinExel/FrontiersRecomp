@@ -44,6 +44,7 @@ class SamplerLimits(unittest.TestCase):
     def test_guest_limits_and_lod_modes(self): self.run_mode(0)
     def test_small_device_limits(self): self.run_mode(1)
     def test_optional_anisotropy_absent(self): self.run_mode(2)
+    def test_sonic_preserves_sampler_lod_and_anisotropy(self): self.run_mode(3)
 
 
 if __name__ == '__main__': unittest.main()

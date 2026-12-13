@@ -15,10 +15,12 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[4]
 OUT_PATH = ROOT / "nxnative/dm/android/themes/sxsg/shadow_xbox_btnimg.bc7.z"
+PS_OUT_PATH = ROOT / "nxnative/dm/android/themes/sxsg/shadow_ps_btnimg.bc7.z"
+FACE_GLYPH_DIR = ROOT / "nxnative/dm/android/themes/sxsg/xbox_prompt_glyphs"
 
 W, H = 768, 640
 CELL = 128
@@ -37,7 +39,7 @@ BLACK = (8, 8, 12, 255)
 CYAN = (32, 212, 255, 255)
 DIM_WHITE = (205, 208, 214, 255)
 DIM_PAD = (58, 62, 68, 255)
-
+FACE_GLYPHS = {label: FACE_GLYPH_DIR / f"xbox-{label.lower()}.png" for label in "ABXY"}
 
 def load_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for path in FONT_CANDIDATES:
@@ -74,6 +76,35 @@ def finish_cell(im: Image.Image) -> Image.Image:
     # the white outline so outer pixels fade cleanly to white-transparent,
     # then LANCZOS-downsample directly.
     return im.resize((CELL, CELL), Image.Resampling.LANCZOS)
+
+
+def draw_shadow_face_prompt(label: str) -> Image.Image:
+    """Use Kenney's Xbox letter shape in Shadow's stock black/white button frame."""
+    source = Image.open(FACE_GLYPHS[label]).convert("RGBA")
+    bounds = source.getchannel("A").getbbox()
+    if bounds is None:
+        raise ValueError(f"empty Xbox {label} prompt glyph: {FACE_GLYPHS[label]}")
+    source_alpha = source.getchannel("A").crop(bounds)
+
+    im, d = new_cell()
+    S = SS
+    x0, y0, x1, y1 = 25 * S, 25 * S, 103 * S, 103 * S
+    d.ellipse((x0, y0, x1, y1), fill=WHITE)
+    border = 6.5 * S
+    d.ellipse((x0 + border, y0 + border, x1 - border, y1 - border), fill=BLACK)
+
+    # The source button has a white face with the Xbox letter cut out. Recover
+    # that letter mask, then render it white inside Shadow's black button face.
+    size = 50 * S
+    glyph_alpha = source_alpha.resize((size, size), Image.Resampling.LANCZOS)
+    circle = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(circle).ellipse((1, 1, size - 2, size - 2), fill=255)
+    letter_mask = ImageChops.subtract(circle, glyph_alpha)
+    letter = Image.new("RGBA", (size, size), WHITE)
+    letter.putalpha(letter_mask)
+    im.alpha_composite(letter, ((CELL * S - size) // 2, (CELL * S - size) // 2))
+    return finish_cell(im)
+
 
 
 def draw_circle_button(label: str | None = None, glyph: str | None = None, compact_rect: bool = False) -> Image.Image:
@@ -254,14 +285,76 @@ def draw_stick(label: str, active_dir: str) -> Image.Image:
     return finish_cell(im)
 
 
-def build_atlas() -> Image.Image:
+def draw_ps_face_prompt(kind: str) -> Image.Image:
+    """Render PlayStation Cross/Circle/Square/Triangle inside Shadow's black/white circle frame."""
+    im, d = new_cell()
+    S = SS
+    x0, y0, x1, y1 = 25 * S, 25 * S, 103 * S, 103 * S
+    d.ellipse((x0, y0, x1, y1), fill=WHITE)
+    border = 6.5 * S
+    d.ellipse((x0 + border, y0 + border, x1 - border, y1 - border), fill=BLACK)
+    cx, cy = 64 * S, 64 * S
+    sw = int(5.5 * S)
+    if kind == "cross":
+        r = 16 * S
+        col = (120, 180, 255, 255)
+        d.line((cx - r, cy - r, cx + r, cy + r), fill=col, width=sw)
+        d.line((cx - r, cy + r, cx + r, cy - r), fill=col, width=sw)
+    elif kind == "circle":
+        r = 17 * S
+        col = (255, 110, 110, 255)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=col, width=sw)
+    elif kind == "square":
+        r = 15 * S
+        col = (235, 140, 235, 255)
+        d.rectangle((cx - r, cy - r, cx + r, cy + r), outline=col, width=sw)
+    elif kind == "triangle":
+        r = 18 * S
+        col = (110, 230, 175, 255)
+        pts = [(cx, cy - r), (cx - r * 0.92, cy + r * 0.72), (cx + r * 0.92, cy + r * 0.72)]
+        d.polygon(pts, outline=col, width=sw)
+    return finish_cell(im)
+
+
+def build_atlas(ps: bool = False) -> Image.Image:
     atlas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    cells: dict[tuple[int, int], Image.Image] = {
-        # Row 0: A, B, X, Y, Menu
-        (0, 0): draw_circle_button(label="A"),
-        (1, 0): draw_circle_button(label="B"),
-        (2, 0): draw_circle_button(label="X"),
-        (3, 0): draw_circle_button(label="Y"),
+    if ps:
+        cells: dict[tuple[int, int], Image.Image] = {
+            (0, 0): draw_ps_face_prompt("cross"),
+            (1, 0): draw_ps_face_prompt("circle"),
+            (2, 0): draw_ps_face_prompt("square"),
+            (3, 0): draw_ps_face_prompt("triangle"),
+            (4, 0): draw_circle_button(glyph="menu"),
+            (0, 1): draw_bumper("L1", is_right=False),
+            (1, 1): draw_bumper("R1", is_right=True),
+            (2, 1): draw_trigger("L2", is_right=False),
+            (3, 1): draw_trigger("R2", is_right=True),
+            (4, 1): draw_circle_button(glyph="view", compact_rect=True),
+            (0, 2): draw_dpad("up"),
+            (1, 2): draw_dpad("down"),
+            (2, 2): draw_dpad("right"),
+            (3, 2): draw_dpad("left"),
+            (4, 2): draw_bumper("L1", is_right=False),
+            (0, 3): draw_stick("R3", "up"),
+            (1, 3): draw_stick("R3", "down"),
+            (2, 3): draw_stick("R3", "right"),
+            (3, 3): draw_stick("R3", "left"),
+            (4, 3): draw_bumper("R1", is_right=True),
+            (5, 3): draw_stick("L3", "all4"),
+            (0, 4): draw_stick("L3", "up"),
+            (1, 4): draw_stick("L3", "down"),
+            (2, 4): draw_stick("L3", "right"),
+            (3, 4): draw_stick("L3", "left"),
+            (4, 4): draw_stick("L3", "click"),
+            (5, 4): draw_stick("R3", "click"),
+        }
+    else:
+        cells = {
+        # Row 0: ready Xbox face-button prompts, then Menu.
+        (0, 0): draw_shadow_face_prompt("A"),
+        (1, 0): draw_shadow_face_prompt("B"),
+        (2, 0): draw_shadow_face_prompt("X"),
+        (3, 0): draw_shadow_face_prompt("Y"),
         (4, 0): draw_circle_button(glyph="menu"),
         # Row 1: LB, RB, LT, RT, View
         (0, 1): draw_bumper("LB", is_right=False),
@@ -479,7 +572,7 @@ int main(int argc, char **argv) {
 """
 
 
-def encode_bc7_mode6(rgba_bytes: bytes) -> bytes:
+def encode_bc7_mode6(rgba_bytes: bytes, w: int = W, h: int = H) -> bytes:
     with tempfile.TemporaryDirectory() as tmp:
         c_path = os.path.join(tmp, "bc7enc.c")
         bin_path = os.path.join(tmp, "bc7enc")
@@ -488,20 +581,58 @@ def encode_bc7_mode6(rgba_bytes: bytes) -> bytes:
         Path(c_path).write_text(BC7_ENC_C)
         Path(in_path).write_bytes(rgba_bytes)
         subprocess.run(["clang", "-O2", c_path, "-lm", "-o", bin_path], check=True)
-        subprocess.run([bin_path, str(W), str(H), in_path, out_path], check=True)
+        subprocess.run([bin_path, str(w), str(h), in_path, out_path], check=True)
         return Path(out_path).read_bytes()
 
 
+def load_png_atlas(path: str, tw: int = W, th: int = H, swap_shadow_xy: bool = False) -> Image.Image:
+    im = Image.open(path).convert("RGBA")
+    if im.size != (tw, th):
+        im = im.convert("RGBa").resize((tw, th), Image.Resampling.LANCZOS).convert("RGBA")
+    if swap_shadow_xy:
+        box2 = (2 * CELL, 0, 3 * CELL, CELL)
+        box3 = (3 * CELL, 0, 4 * CELL, CELL)
+        c2 = im.crop(box2)
+        c3 = im.crop(box3)
+        im.paste(c3, (2 * CELL, 0))
+        im.paste(c2, (3 * CELL, 0))
+    return im
+
+
 def main() -> int:
-    atlas = build_atlas()
+    args = sys.argv[1:]
+    if "--sonic-band" in args:
+        idx = args.index("--sonic-band")
+        if idx + 1 >= len(args):
+            raise SystemExit("--sonic-band requires a path")
+        tw, th = 1344, 192
+        im = load_png_atlas(args[idx + 1], tw=tw, th=th, swap_shadow_xy=False)
+        bc7 = encode_bc7_mode6(im.tobytes(), w=tw, h=th)
+        expected = (tw // 4) * (th // 4) * 16
+        if len(bc7) != expected:
+            raise RuntimeError(f"Expected {expected} BC7 bytes, got {len(bc7)}")
+        out_p = ROOT / "nxnative/dm/android/themes/sxsg/sonic_ps_band.bc7.z"
+        compressed = zlib.compress(bc7, 9)
+        out_p.write_bytes(compressed)
+        print(f"Wrote {out_p} ({len(compressed)} bytes compressed -> {len(bc7)} bytes BC7)")
+        return 0
+    ps = "--ps" in args
+    src_png = None
+    if "--from-png" in args:
+        idx = args.index("--from-png")
+        if idx + 1 >= len(args):
+            raise SystemExit("--from-png requires a path")
+        src_png = args[idx + 1]
+    out_p = PS_OUT_PATH if ps else OUT_PATH
+    atlas = load_png_atlas(src_png) if src_png else build_atlas(ps=ps)
     bc7 = encode_bc7_mode6(atlas.tobytes())
     expected = (W // 4) * (H // 4) * 16
     if len(bc7) != expected:
         raise RuntimeError(f"Expected {expected} BC7 bytes, got {len(bc7)}")
     compressed = zlib.compress(bc7, 9)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_bytes(compressed)
-    print(f"Wrote {OUT_PATH} ({len(compressed)} bytes compressed -> {len(bc7)} bytes BC7)")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(compressed)
+    print(f"Wrote {out_p} ({len(compressed)} bytes compressed -> {len(bc7)} bytes BC7)")
     return 0
 
 

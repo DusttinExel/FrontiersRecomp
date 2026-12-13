@@ -8,10 +8,40 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
     vk_end_pass_land();
     vkimg_t *im = vk_tex(c->tex); const vkfmt_t *f = vk_fmt(c->tex->d.format);
     if (!im || !f) return;
-    VkBuffer b; VkDeviceSize o;
-    if (!vk_buf_at(c->src, 1, &b, &o)) { VKRED_ONCE(70, "buffer of a buffer ↔ texture copy outside the memory pools"); return; }
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceSize o = 0;
+    vkpool_t *cp = NULL;
+    if (f->dec) {
+        if (!to_texture) { VKRED_ONCE(71, "copy of a BC texture decoded on the CPU into a buffer: skipped"); return; }
+        // Only scratch reaches Vulkan. Keep the CPU source in guest pages
+        // even when its rows cross an AHardwareBuffer chunk boundary.
+        if (c->r.width <= 0 || c->r.height < 0 || c->r.depth < 0) return;
+        size_t row = (((size_t)c->r.width + 3) / 4) * f->bpb;
+        size_t rows = c->r.height ? ((size_t)c->r.height + 3) / 4 : 1;
+        size_t pitch = S.row_stride > 0 ? (size_t)S.row_stride : row;
+        size_t layers = c->r.depth ? (size_t)c->r.depth : 1;
+        if (pitch < row || pitch > SIZE_MAX / rows) return;
+        size_t slice = S.image_stride > 0 ? (size_t)S.image_stride : pitch * rows;
+        size_t last = (rows - 1) * pitch + row;
+        if ((layers > 1 && slice > (SIZE_MAX - last) / (layers - 1)) ||
+            !mtl_addr(c->src, (layers - 1) * slice + last, NULL, NULL)) {
+            VKRED_ONCE(70, "CPU BC upload outside the memory pool"); return;
+        }
+    } else if (!vk_buf_pool_at(c->src, 1, &b, &o, &cp)) { VKRED_ONCE(70, "buffer of a buffer ↔ texture copy outside the memory pools"); return; }
     VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_barrier_transfer_before(cb);
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1;
+    uint64_t copy_bytes = 0, cross_dst_bytes = 0;
+    if (!f->dec && c->r.width > 0 && c->r.height >= 0 && c->r.depth >= 0 && f->bpb) {
+        size_t bx = ((size_t)c->r.width + bw - 1) / bw;
+        size_t by = c->r.height ? ((size_t)c->r.height + bh - 1) / bh : 1;
+        size_t row_bytes = bx * f->bpb;
+        size_t pitch = S.row_stride > 0 ? (size_t)S.row_stride : row_bytes;
+        size_t slice = S.image_stride > 0 ? (size_t)S.image_stride : pitch * by;
+        size_t layers = c->r.depth ? (size_t)c->r.depth : 1;
+        if (pitch >= row_bytes && by > 0 && pitch <= SIZE_MAX / by &&
+            (layers <= 1 || slice <= (SIZE_MAX - ((by - 1) * pitch + row_bytes)) / (layers - 1))) {
+            copy_bytes = (uint64_t)((layers - 1) * slice + (by - 1) * pitch + row_bytes);
+        }
+    }
     uint32_t rowlen = S.row_stride > 0 && f->bpb ? (uint32_t)(S.row_stride / f->bpb) * bw : 0;
     uint32_t imgh = S.image_stride > 0 && S.row_stride > 0 ? (uint32_t)(S.image_stride / S.row_stride) * bh : 0;
     int layered = im->layers > 1, depth = c->r.depth ? c->r.depth : 1;
@@ -30,7 +60,6 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
                                     &ov_pitch, &ov_bytes);
     }
     if (f->dec) {   // a BC format the device lacks (gfx_vk_tex.c bc_decode): the blocks decoded on the CPU from the buffer's memory as the replay reaches the copy
-        if (!to_texture) { VKRED_ONCE(71, "copy of a BC texture decoded on the CPU into a buffer: skipped"); return; }
         uint32_t w = (uint32_t)c->r.width, h = (uint32_t)(c->r.height ? c->r.height : 1), nz = (uint32_t)depth;
         const uint8_t *bc_src = btn_ov ? btn_ov : (const uint8_t *)(uintptr_t)c->src;
         size_t pitch = btn_ov ? ov_pitch : (S.row_stride > 0 ? (size_t)S.row_stride : (size_t)((w + 3) / 4) * f->bpb);
@@ -40,19 +69,22 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
             if (r.imageSubresource.mipLevel == 0) {
                 uint32_t ox = (uint32_t)r.imageOffset.x >> 1, oy = (uint32_t)r.imageOffset.y >> 1;
                 uint32_t dw = w > 1 ? w >> 1 : 1, dh = h > 1 ? h >> 1 : 1;
+                // Clipping changes the Vulkan copy extent only. Keep the decoded row and layer pitches.
+                uint32_t row_pixels = dw, layer_rows = dh;
                 if (ox >= im->w || oy >= im->h) return;
                 if (ox + dw > im->w) dw = im->w - ox;
                 if (oy + dh > im->h) dh = im->h - oy;
-                size_t dout = (size_t)dw * dh * f->dbpp;
-                uint8_t *tmp = malloc(out);
+                size_t dout = (size_t)row_pixels * layer_rows * f->dbpp;
+                uint8_t *tmp = malloc((size_t)w * (h < VK_BC_STRIP_ROWS ? h : VK_BC_STRIP_ROWS) * f->dbpp);
                 if (!tmp) return;
                 VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(dout * nz, 16, &sb, &so);
                 for (uint32_t z = 0; z < nz; z++) {
-                    vk_bc_decode(f, bc_src + z * slice, pitch, w, h, 1, tmp);
-                    vk_bc_downsample_2x(f, tmp, w, h, p + z * dout);
+                    vk_bc_decode_half(f, bc_src + z * slice, pitch, w, h, tmp, p + z * dout);
                 }
                 free(tmp);
-                b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
+                b = sb; r.bufferOffset = so;
+                r.bufferRowLength = dw == row_pixels ? 0 : row_pixels;
+                r.bufferImageHeight = dh == layer_rows ? 0 : layer_rows;
                 r.imageOffset.x = (int32_t)ox; r.imageOffset.y = (int32_t)oy;
                 r.imageExtent.width = dw; r.imageExtent.height = dh;
             } else {
@@ -65,7 +97,7 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
                 if ((uint32_t)r.imageOffset.y + r.imageExtent.height > mh) r.imageExtent.height = mh - (uint32_t)r.imageOffset.y;
                 VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
                 for (uint32_t z = 0; z < nz; z++) vk_bc_decode(f, bc_src + z * slice, pitch, w, h, 1, p + z * out);
-                b = sb; r.bufferOffset = so; r.bufferRowLength = (w != r.imageExtent.width) ? w : 0; r.bufferImageHeight = 0;
+                b = sb; r.bufferOffset = so; r.bufferRowLength = (w != r.imageExtent.width) ? w : 0; r.bufferImageHeight = h != r.imageExtent.height ? h : 0;
             }
         } else {
             VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
@@ -76,11 +108,41 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
         VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(ov_bytes, 16, &sb, &so);
         memcpy(p, btn_ov, ov_bytes);
         b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
+    } else if (cp && copy_bytes > 0 && c->src + copy_bytes > cp->hi && cp->hi < cp->end &&
+               copy_bytes <= (32ull << 20) && mtl_addr(c->src, copy_bytes, NULL, NULL)) {
+        uint64_t aligned_bytes = (copy_bytes + 3u) & ~3ull;
+        VkBuffer sb; VkDeviceSize so;
+        uint8_t *sp = vk_scratch(to_texture ? copy_bytes : aligned_bytes, 16, &sb, &so);
+        if (sp) {
+            if (to_texture) {
+                if ((c->src & 3u) == 0 && (copy_bytes & 3u) == 0 && vk_buf_copy_chunks(cb, c->src, copy_bytes, sb, so, 0)) {
+                    vk_barrier_transfer_after(cb);
+                    vk_barrier_transfer_before(cb);
+                } else {
+                    vk_ubd_read(c->src, copy_bytes, sp);
+                }
+            } else if ((c->src & 3u) == 0) {
+                cross_dst_bytes = aligned_bytes;
+            }
+            if (to_texture || cross_dst_bytes) {
+                b = sb; r.bufferOffset = so;
+                static int logged;
+                if (logged++ < 8) VKLOG("bridged cross-chunk buffer↔texture copy %#llx +%#llx (%s)", (unsigned long long)c->src, (unsigned long long)copy_bytes, to_texture ? "to texture" : "to buffer");
+            }
+        }
     }
     if (g_watch_off >= 0) { char w[96]; snprintf(w, sizeof w, "buffer copy %s (buffer %#llx, %dx%d)", to_texture ? "destination" : "source", (unsigned long long)c->src, c->r.width, c->r.height); vk_watch(im, w); }
     if (to_texture) { vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r); im->gpu_w = 1; }
     else { vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &r);
-        void vk_gpu_wrote(uint64_t a, uint64_t n); vkpool_t *p = vk_pool_of(c->src, 1); vk_gpu_wrote(c->src, p ? p->hi - c->src : 1); vk_readback_unknown(); }   // (to the pool's end: the copy's extent in memory is not worked out here)
+        if (cross_dst_bytes) {
+            vk_barrier_transfer_after(cb);
+            vk_barrier_transfer_before(cb);
+            vk_buf_copy_chunks(cb, c->src, cross_dst_bytes, b, r.bufferOffset, 1);
+            void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote(c->src, copy_bytes); vk_readback_unknown();
+        } else {
+            void vk_gpu_wrote(uint64_t a, uint64_t n); vkpool_t *p = vk_pool_of(c->src, 1); vk_gpu_wrote(c->src, p ? p->hi - c->src : 1); vk_readback_unknown();
+        }
+    }   // (to the pool's end: the copy's extent in memory is not worked out here)
     vk_barrier_transfer_after(cb);
 }
 // Scaled copies of depth and stencil: Adreno blits no depth-stencil format (Pokémon Legends: Arceus copies its 1920x1080 D24S8 depth to a 480x270 one, which stayed unwritten), so each

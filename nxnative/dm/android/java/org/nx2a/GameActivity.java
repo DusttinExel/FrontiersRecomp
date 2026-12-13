@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
@@ -27,10 +28,60 @@ import org.json.JSONObject;
 /** Optional Java text entry; the ordinary NativeActivity APK remains code-less. */
 public class GameActivity extends NativeActivity {
     private static final int REQ_PICK_DRIVER = 2001;
+    private static final int REQ_PICK_DLC = 2002;
+    private static final int REQ_PICK_DLC_KEYS = 2003;
+    private static final int REQ_PICK_LSFG_DLL = 2004;
+    private static final int REQ_PICK_UPDATE = 2005;
+    private static final int REQ_PICK_UPDATE_KEYS = 2006;
+    private static final int REQ_PICK_UPDATE_BASE = 2007;
     private static final long MAX_DRIVER_BYTES = 128L * 1024L * 1024L;
     private final GameKeyboard keyboard = new GameKeyboard(this);
+    private volatile Uri pendingUpdateUri;
 
     private static native void nativeOnDriverImported(String libPath, String displayName, String error);
+    private static native void nativeOnDlcInstalled(int count, String error);
+    private static native void nativeOnLsfgImported(String path, String error);
+
+    /** Called once off the UI thread after native log rotation. */
+    public String previousGameExit(int pid, long startedMs) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return null;
+        try {
+            return ExitHistory.lookup(getSystemService(android.app.ActivityManager.class), pid, startedMs);
+        } catch (RuntimeException unavailable) {
+            return "history unavailable";
+        }
+    }
+
+    // Isolate API 30 references so the activity also loads on Android 10.
+    private static final class ExitHistory {
+        static String lookup(android.app.ActivityManager manager, int pid, long startedMs) {
+            if (manager == null) return "history unavailable";
+            for (android.app.ApplicationExitInfo info :
+                    manager.getHistoricalProcessExitReasons(null, pid, 1)) {
+                if (info.getPid() != pid || info.getTimestamp() < startedMs) continue;
+                String reason;
+                switch (info.getReason()) {
+                    case android.app.ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low_memory"; break;
+                    case android.app.ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native_crash"; break;
+                    case android.app.ApplicationExitInfo.REASON_CRASH: reason = "java_crash"; break;
+                    case android.app.ApplicationExitInfo.REASON_ANR: reason = "anr"; break;
+                    case android.app.ApplicationExitInfo.REASON_SIGNALED: reason = "signal"; break;
+                    case android.app.ApplicationExitInfo.REASON_EXIT_SELF: reason = "self_exit"; break;
+                    default: reason = "other";
+                }
+                return "reason=" + reason + " code=" + info.getReason() + " status=" + info.getStatus()
+                        + " timestamp_ms=" + info.getTimestamp() + " rss_kib=" + info.getRss()
+                        + " pss_kib=" + info.getPss();
+            }
+            return "no matching exit record";
+        }
+    }
+
+    /** NativeActivity reads this before starting either game program. */
+    public String gameDataPath() {
+        File root = GameStorage.selected(this);
+        return root == null ? "" : root.getAbsolutePath();
+    }
 
     private static String text(byte[] value) {
         return value == null ? "" : new String(value, StandardCharsets.UTF_8);
@@ -149,19 +200,267 @@ public class GameActivity extends NativeActivity {
         });
     }
 
+    public void openUpdatePicker() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                File root = GameStorage.selected(GameActivity.this);
+                File keys = root != null ? new File(root, "prod.keys") : null;
+                boolean needKeys = (keys == null || !keys.isFile() || keys.length() <= 0L);
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    if (needKeys) showToast("First select prod.keys, then your Update .nsp/.xci");
+                    startActivityForResult(intent, needKeys ? REQ_PICK_UPDATE_KEYS : REQ_PICK_UPDATE);
+                } catch (RuntimeException e) {
+                    showToast("Could not open file picker");
+                }
+            }
+        });
+    }
+
+    public void openDlcPicker() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                File root = GameStorage.selected(GameActivity.this);
+                File keys = root != null ? new File(root, "prod.keys") : null;
+                boolean needKeys = (keys == null || !keys.isFile() || keys.length() <= 0L);
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    if (needKeys) showToast("First select prod.keys, then your DLC .nsp");
+                    startActivityForResult(intent, needKeys ? REQ_PICK_DLC_KEYS : REQ_PICK_DLC);
+                } catch (RuntimeException e) {
+                    showToast("Could not open file picker");
+                }
+            }
+        });
+    }
+
+    public void openLsfgPicker() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    startActivityForResult(intent, REQ_PICK_LSFG_DLL);
+                } catch (RuntimeException e) {
+                    showToast("Could not open file picker");
+                }
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
         if (requestCode == REQ_PICK_DRIVER) {
-            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-            final Uri uri = data.getData();
-            Thread t = new Thread(new Runnable() {
+            new Thread(new Runnable() {
+                @Override public void run() { importDriverUri(uri); }
+            }, "driver-import").start();
+        } else if (requestCode == REQ_PICK_DLC_KEYS) {
+            new Thread(new Runnable() {
                 @Override public void run() {
-                    importDriverUri(uri);
+                    if (saveProdKeysUri(uri)) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { openDlcPicker(); }
+                        });
+                    }
                 }
-            }, "driver-import");
-            t.start();
+            }, "dlc-keys").start();
+        } else if (requestCode == REQ_PICK_DLC) {
+            new Thread(new Runnable() {
+                @Override public void run() { installDlcUri(uri); }
+            }, "dlc-install").start();
+        } else if (requestCode == REQ_PICK_LSFG_DLL) {
+            new Thread(new Runnable() {
+                @Override public void run() { importLsfgDllUri(uri); }
+            }, "lsfg-import").start();
+        } else if (requestCode == REQ_PICK_UPDATE_KEYS) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    if (saveProdKeysUri(uri)) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { openUpdatePicker(); }
+                        });
+                    }
+                }
+            }, "update-keys").start();
+        } else if (requestCode == REQ_PICK_UPDATE) {
+            new Thread(new Runnable() {
+                @Override public void run() { installUpdateUri(null, uri); }
+            }, "update-install").start();
+        } else if (requestCode == REQ_PICK_UPDATE_BASE) {
+            final Uri upUri = pendingUpdateUri;
+            pendingUpdateUri = null;
+            if (upUri != null) {
+                new Thread(new Runnable() {
+                    @Override public void run() { installUpdateUri(uri, upUri); }
+                }, "update-install-base").start();
+            }
         }
+    }
+
+    private boolean saveProdKeysUri(Uri uri) {
+        File root = GameStorage.selected(this);
+        if (root == null) { showToast("Game storage unavailable"); return false; }
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("Cannot open prod.keys");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n, total = 0;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > (1 << 20)) throw new IOException("prod.keys too large");
+                bos.write(buf, 0, n);
+            }
+            try (FileOutputStream out = new FileOutputStream(new File(root, "prod.keys"))) {
+                out.write(bos.toByteArray());
+            }
+            return true;
+        } catch (Exception e) {
+            showToast("Failed to save prod.keys: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void installUpdateUri(Uri baseUri, final Uri updateUri) {
+        File root = GameStorage.selected(this);
+        if (root == null) { showToast("Game storage unavailable"); return; }
+        File keysFile = new File(root, "prod.keys");
+        if (!keysFile.isFile() || keysFile.length() <= 0L) {
+            showToast("Missing prod.keys");
+            return;
+        }
+        showToast("Installing Update...");
+        ParcelFileDescriptor bpfd = null;
+        ParcelFileDescriptor upfd = null;
+        try {
+            byte[] keysBytes = new byte[(int) keysFile.length()];
+            try (FileInputStream fis = new FileInputStream(keysFile)) {
+                int off = 0, n;
+                while (off < keysBytes.length && (n = fis.read(keysBytes, off, keysBytes.length - off)) > 0) off += n;
+            }
+            if (baseUri != null) {
+                bpfd = getContentResolver().openFileDescriptor(baseUri, "r");
+                if (bpfd == null) throw new IOException("Failed to open Base game file");
+            }
+            upfd = getContentResolver().openFileDescriptor(updateUri, "r");
+            if (upfd == null) throw new IOException("Failed to open Update file");
+            String res = NspExtractor.nativeExtractUpdate(
+                    bpfd != null ? bpfd.getFd() : -1,
+                    upfd.getFd(),
+                    keysBytes,
+                    root.getAbsolutePath(),
+                    null);
+            if ("NEED_BASE".equals(res) && baseUri == null) {
+                pendingUpdateUri = updateUri;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showToast("Select Base game .nsp/.xci to apply update");
+                        try {
+                            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            intent.addCategory(Intent.CATEGORY_OPENABLE);
+                            intent.setType("*/*");
+                            startActivityForResult(intent, REQ_PICK_UPDATE_BASE);
+                        } catch (RuntimeException e) {
+                            showToast("Could not open file picker");
+                        }
+                    }
+                });
+                return;
+            }
+            if (res != null && res.startsWith("OK:")) {
+                int cnt = 0;
+                try { cnt = Integer.parseInt(res.substring(3)); } catch (NumberFormatException ignored) {}
+                showToast("Update installed (" + cnt + " file(s)). Restart game to apply.");
+            } else {
+                String err = (res != null && !res.isEmpty()) ? res : "Update install failed";
+                showToast(err);
+            }
+        } catch (Exception e) {
+            String err = e.getMessage() != null ? e.getMessage() : e.toString();
+            showToast("Update error: " + err);
+        } finally {
+            if (upfd != null) try { upfd.close(); } catch (IOException ignored) {}
+            if (bpfd != null) try { bpfd.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private void installDlcUri(Uri uri) {
+        File root = GameStorage.selected(this);
+        if (root == null) { showToast("Game storage unavailable"); return; }
+        File keysFile = new File(root, "prod.keys");
+        if (!keysFile.isFile() || keysFile.length() <= 0L) {
+            showToast("Missing prod.keys");
+            return;
+        }
+        showToast("Installing DLC...");
+        ParcelFileDescriptor pfd = null;
+        try {
+            byte[] keysBytes = new byte[(int) keysFile.length()];
+            try (FileInputStream fis = new FileInputStream(keysFile)) {
+                int off = 0, n;
+                while (off < keysBytes.length && (n = fis.read(keysBytes, off, keysBytes.length - off)) > 0) off += n;
+            }
+            pfd = getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) throw new IOException("Failed to open DLC file");
+            String res = NspExtractor.nativeExtractDlc(pfd.getFd(), keysBytes, root.getAbsolutePath(), null);
+            if (res != null && res.startsWith("OK:")) {
+                int cnt = 1;
+                try { cnt = Integer.parseInt(res.substring(3)); } catch (NumberFormatException ignored) {}
+                showToast("Installed " + cnt + " DLC pack(s). Restart game to apply.");
+                try { nativeOnDlcInstalled(cnt, ""); } catch (UnsatisfiedLinkError ignored) {}
+            } else {
+                String err = (res != null && !res.isEmpty()) ? res : "DLC install failed";
+                showToast(err);
+                try { nativeOnDlcInstalled(0, err); } catch (UnsatisfiedLinkError ignored) {}
+            }
+        } catch (Exception e) {
+            String err = e.getMessage() != null ? e.getMessage() : e.toString();
+            showToast("DLC error: " + err);
+            try { nativeOnDlcInstalled(0, err); } catch (UnsatisfiedLinkError ignored) {}
+        } finally {
+            if (pfd != null) try { pfd.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private void importLsfgDllUri(Uri uri) {
+        File root = GameStorage.selected(this);
+        if (root == null) { showToast("Game storage unavailable"); return; }
+        File dst = new File(root, "Lossless.dll");
+        File tmp = new File(root, ".tmp_lossless.dll");
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            if (in == null) throw new IOException("Cannot open Lossless.dll");
+            byte[] buf = new byte[65536];
+            int n; long total = 0L;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > MAX_DRIVER_BYTES) throw new IOException("File too large");
+                out.write(buf, 0, n);
+            }
+            if (total < 64L) throw new IOException("File is empty or too small");
+        } catch (Exception e) {
+            tmp.delete();
+            String err = e.getMessage() != null ? e.getMessage() : "Import failed";
+            showToast("Lossless.dll import failed: " + err);
+            try { nativeOnLsfgImported("", err); } catch (UnsatisfiedLinkError ignored) {}
+            return;
+        }
+        if (dst.exists()) dst.delete();
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            showToast("Failed to save Lossless.dll");
+            try { nativeOnLsfgImported("", "Rename failed"); } catch (UnsatisfiedLinkError ignored) {}
+            return;
+        }
+        showToast("Lossless.dll imported!");
+        try { nativeOnLsfgImported(dst.getAbsolutePath(), ""); } catch (UnsatisfiedLinkError ignored) {}
     }
 
     private void showToast(final String message) {

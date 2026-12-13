@@ -58,6 +58,7 @@ static inline int ov_beside(const ov_ctl *L, const ov_ctl *c) { return c->ax != 
 // (ov_beside: they scale about their side's top corner, y down from the top edge)
 extern __attribute__((weak)) int dm_overlay_xbox_layout(void);
 extern __attribute__((weak)) int dm_overlay_swap_abxy(void);
+extern __attribute__((weak)) int dm_overlay_swap_xy(void);
 static inline void ov_box(const ov_ctl *c, float W, float H, float b[4]) {   // (c: in OV_LAYOUTS, whose index finds the player's own place and size)
     int l, i = ov_index(c, &l); float s = dm_overlay_scale(), mx, my, cs = 1;
     if (dm_overlay_custom(l, i, &mx, &my, &cs)) { b[0] = mx * W; b[1] = my * H; }
@@ -145,11 +146,18 @@ static inline uint64_t ov_xbox_swap_bits(uint64_t bits) {
     if (bits & DM_BTN_Y) out |= DM_BTN_X;
     return out;
 }
+static inline uint64_t ov_xbox_swap_xy_bits(uint64_t bits) {
+    if (!dm_overlay_swap_xy || !dm_overlay_swap_xy()) return bits;
+    uint64_t out = bits & ~(DM_BTN_X | DM_BTN_Y);
+    if (bits & DM_BTN_X) out |= DM_BTN_Y;
+    if (bits & DM_BTN_Y) out |= DM_BTN_X;
+    return out;
+}
 static inline uint64_t ov_button_bits(const ov_ctl *layout, const ov_ctl *button, float x, float y, float W, float H) {
     if (button->btn == DM_BTN_ZR && dm_overlay_legacy_touch()) return DM_BTN_Y; // Legacy moves Boost from ZR to Y on the Switch layout.
     uint64_t pair = (button->btn & (DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y)) ? ov_face_combo(layout, x, y, W, H) : 0;
     uint64_t raw = pair && (pair & button->btn) ? pair : button->btn;
-    return ov_xbox_swap_bits(raw);
+    return ov_xbox_swap_xy_bits(raw);
 }
 // a d-pad direction's circle in the theme-less drawing: centre offset and radius, in the d-pad's half width (k: 0 right, 1 left, 2 down, 3 up)
 static inline void ov_dpad_dir(int k, float *ox, float *oy, float *r) { float s = 0.42f; *ox = k == 0 ? s * 1.2f : k == 1 ? -s * 1.2f : 0; *oy = k == 2 ? s * 1.2f : k == 3 ? -s * 1.2f : 0; *r = s * 0.75f; }
@@ -169,14 +177,14 @@ void dm_overlay_theme_done(const ov_theme *t);   // the pixels are on the GPU: t
 
 // ---- the pause menu: a panel in the middle of the window: a row of tabs, the open tab's rows, and Resume. Everything is placed in a panel rectangle p
 // (x, y, width, height: the window's for touches, the raster's for drawing), so the touches and the drawing agree ----
-enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PAD, OVM_SCHEME, OVM_EXPORT, OVM_IMPORT, OVM_AUDIO, OVM_MODE, OVM_SCALE, OVM_DRIVER, OVM_TARGET, OVM_FSR, OVM_QUALITY, OVM_FPS, OVM_DIAGNOSTICS, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
+enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PAD, OVM_SCHEME, OVM_EXPORT, OVM_IMPORT, OVM_AUDIO, OVM_UPDATE, OVM_DLC, OVM_LSFG, OVM_LSFG_DLL, OVM_MODE, OVM_SCALE, OVM_DRIVER, OVM_TARGET, OVM_FSR, OVM_QUALITY, OVM_FPS, OVM_DIAGNOSTICS, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
             // OVM_EDIT: the layout editor; OVM_MODE: internal render resolution; OVM_QUALITY: graphics quality preset; OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
             // OVM_PAD: face buttons Nintendo / Xbox layout (front_android.c pad_labels); OVM_SCHEME: Auto/Standard/Classic gamepad layout
 #define OVM_TABS 3
 #define OVM_PER_TAB 8
 static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {
     {OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PAD, OVM_SCHEME, -1, -1},
-    {OVM_EXPORT, OVM_IMPORT, OVM_AUDIO, -1, -1, -1, -1, -1},
+    {OVM_EXPORT, OVM_IMPORT, OVM_AUDIO, OVM_UPDATE, OVM_DLC, OVM_LSFG, OVM_LSFG_DLL, -1},
     {OVM_MODE, OVM_SCALE, OVM_DRIVER, OVM_TARGET, OVM_FSR, OVM_QUALITY, OVM_FPS, OVM_DIAGNOSTICS}
 };
 static const char *const OVM_TAB_NAMES[OVM_TABS] = {"Gamepad", "Game", "Graphics"};

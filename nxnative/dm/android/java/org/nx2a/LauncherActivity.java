@@ -26,23 +26,34 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 /** First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
 public final class LauncherActivity extends Activity {
     private static final int REQ_PICK_NSP = 1001;
     private static final int REQ_PICK_KEYS = 1002;
+    private static final int REQ_PICK_UPDATE = 1003;
+    private static final int REQ_PICK_DLC = 1004;
     private static final String MARKER_UNPACKING = ".sxsg_unpacking";
     private static final long REQUIRED_TOTAL_BYTES = 20_000_000_000L;
 
     private Uri nspUri;
     private Uri keysUri;
+    private Uri updateUri;
+    private final List<Uri> dlcUris = new ArrayList<>();
     private volatile boolean running;
 
     private Button pickNspBtn;
     private Button pickKeysBtn;
+    private Button pickUpdateBtn;
+    private Button pickDlcBtn;
     private Button unpackBtn;
+    private Button storageBtn;
     private TextView nspLabel;
     private TextView keysLabel;
+    private TextView updateLabel;
+    private TextView dlcLabel;
     private ProgressBar progressBar;
     private TextView progressLabel;
     private TextView errorLabel;
@@ -61,9 +72,22 @@ public final class LauncherActivity extends Activity {
         buildUi();
     }
 
-    private File dataRoot() {
-        File ext = getExternalFilesDir(null);
-        return ext != null ? ext : getFilesDir();
+    private File dataRoot() { return GameStorage.selected(this); }
+
+    private void updateStorageLabel() {
+        storageBtn.setText("Install location (tap to change): " + GameStorage.label(this, dataRoot()));
+    }
+
+    private void selectNextStorage() {
+        java.util.List<File> choices = GameStorage.available(this);
+        if (choices.isEmpty()) { showError("No writable game storage is mounted."); return; }
+        File current = dataRoot();
+        int index = choices.indexOf(current);
+        File next = choices.get((index + 1) % choices.size());
+        if (!GameStorage.select(this, next)) { showError("Could not save the selected storage."); return; }
+        errorLabel.setVisibility(View.GONE);
+        updateStorageLabel();
+        if (isDataReady(next)) launchGame();
     }
 
     static boolean isDataReady(File dir) {
@@ -150,13 +174,22 @@ public final class LauncherActivity extends Activity {
         subtitle.setPadding(0, dp(4), 0, dp(14));
         card.addView(subtitle);
 
+        storageBtn = makeButton("", 0xFF28354A);
+        storageBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        storageBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { selectNextStorage(); }
+        });
+        updateStorageLabel();
+        card.addView(storageBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         // Row 1: Select NSP
         LinearLayout r1 = new LinearLayout(this);
         r1.setOrientation(LinearLayout.HORIZONTAL);
         r1.setGravity(Gravity.CENTER_VERTICAL);
         pickNspBtn = makeButton("Select NSP / XCI", 0xFF28354A);
         pickNspBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openPicker(REQ_PICK_NSP); }
+            @Override public void onClick(View v) { openPicker(REQ_PICK_NSP, false); }
         });
         nspLabel = new TextView(this);
         nspLabel.setText("No file selected");
@@ -171,10 +204,10 @@ public final class LauncherActivity extends Activity {
         LinearLayout r2 = new LinearLayout(this);
         r2.setOrientation(LinearLayout.HORIZONTAL);
         r2.setGravity(Gravity.CENTER_VERTICAL);
-        r2.setPadding(0, dp(10), 0, dp(14));
+        r2.setPadding(0, dp(10), 0, dp(10));
         pickKeysBtn = makeButton("Select prod.keys", 0xFF28354A);
         pickKeysBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openPicker(REQ_PICK_KEYS); }
+            @Override public void onClick(View v) { openPicker(REQ_PICK_KEYS, false); }
         });
         keysLabel = new TextView(this);
         keysLabel.setText("No file selected");
@@ -184,6 +217,42 @@ public final class LauncherActivity extends Activity {
         r2.addView(pickKeysBtn);
         r2.addView(keysLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         card.addView(r2);
+
+        // Row 3: Select Update (optional)
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.setGravity(Gravity.CENTER_VERTICAL);
+        r3.setPadding(0, 0, 0, dp(10));
+        pickUpdateBtn = makeButton("Update (optional)", 0xFF28354A);
+        pickUpdateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPicker(REQ_PICK_UPDATE, false); }
+        });
+        updateLabel = new TextView(this);
+        updateLabel.setText("None");
+        updateLabel.setTextColor(0xFF9AA7BD);
+        updateLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        updateLabel.setPadding(dp(14), 0, 0, 0);
+        r3.addView(pickUpdateBtn);
+        r3.addView(updateLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(r3);
+
+        // Row 4: Select DLC (optional, multi-select)
+        LinearLayout r4 = new LinearLayout(this);
+        r4.setOrientation(LinearLayout.HORIZONTAL);
+        r4.setGravity(Gravity.CENTER_VERTICAL);
+        r4.setPadding(0, 0, 0, dp(14));
+        pickDlcBtn = makeButton("DLC (optional)", 0xFF28354A);
+        pickDlcBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPicker(REQ_PICK_DLC, true); }
+        });
+        dlcLabel = new TextView(this);
+        dlcLabel.setText("None");
+        dlcLabel.setTextColor(0xFF9AA7BD);
+        dlcLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dlcLabel.setPadding(dp(14), 0, 0, 0);
+        r4.addView(pickDlcBtn);
+        r4.addView(dlcLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(r4);
 
         // Action button: Unpack
         unpackBtn = makeButton("Unpack", 0xFF1E78FF);
@@ -223,18 +292,41 @@ public final class LauncherActivity extends Activity {
         setContentView(scroll);
     }
 
-    private void openPicker(int requestCode) {
+    private void openPicker(int requestCode, boolean allowMultiple) {
         if (running) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        if (allowMultiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(intent, requestCode);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_PICK_DLC) {
+            dlcUris.clear();
+            if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    Uri u = data.getClipData().getItemAt(i).getUri();
+                    if (u != null) dlcUris.add(u);
+                }
+            } else if (data.getData() != null) {
+                dlcUris.add(data.getData());
+            }
+            if (dlcUris.isEmpty()) {
+                dlcLabel.setText("None");
+            } else if (dlcUris.size() == 1) {
+                dlcLabel.setText(displayName(dlcUris.get(0)));
+            } else {
+                dlcLabel.setText(dlcUris.size() + " DLC file(s) selected");
+            }
+            errorLabel.setVisibility(View.GONE);
+            updateButtons();
+            return;
+        }
+        if (data.getData() == null) return;
         Uri uri = data.getData();
         String name = displayName(uri);
         if (requestCode == REQ_PICK_NSP) {
@@ -243,6 +335,9 @@ public final class LauncherActivity extends Activity {
         } else if (requestCode == REQ_PICK_KEYS) {
             keysUri = uri;
             keysLabel.setText(name);
+        } else if (requestCode == REQ_PICK_UPDATE) {
+            updateUri = uri;
+            updateLabel.setText(name);
         }
         errorLabel.setVisibility(View.GONE);
         updateButtons();
@@ -276,8 +371,11 @@ public final class LauncherActivity extends Activity {
 
     private void updateButtons() {
         boolean ready = !running && nspUri != null && keysUri != null;
+        storageBtn.setEnabled(!running);
         pickNspBtn.setEnabled(!running);
         pickKeysBtn.setEnabled(!running);
+        if (pickUpdateBtn != null) pickUpdateBtn.setEnabled(!running);
+        if (pickDlcBtn != null) pickDlcBtn.setEnabled(!running);
         unpackBtn.setEnabled(ready);
         unpackBtn.setAlpha(ready ? 1.0f : 0.45f);
     }
@@ -296,7 +394,10 @@ public final class LauncherActivity extends Activity {
     private void startUnpack() {
         if (running || nspUri == null || keysUri == null) return;
         final File root = dataRoot();
-        root.mkdirs();
+        if (root == null || (!root.isDirectory() && !root.mkdirs()) || !root.canWrite()) {
+            showError("Selected storage is unavailable or not writable. Select a mounted device.");
+            return;
+        }
 
         // Check available space (accounting for any files already unpacked from a prior partial run)
         try {
@@ -316,6 +417,12 @@ public final class LauncherActivity extends Activity {
         } catch (RuntimeException ignored) {
         }
 
+        // Persist even the default choice before writing any files. Otherwise a
+        // later change in Android's volume order could select a different root.
+        if (!GameStorage.select(this, root)) {
+            showError("Could not save the selected storage. Check that it is still mounted.");
+            return;
+        }
         running = true;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         updateButtons();
@@ -327,11 +434,14 @@ public final class LauncherActivity extends Activity {
 
         final Uri pickedNsp = nspUri;
         final Uri pickedKeys = keysUri;
+        final Uri pickedUpdate = updateUri;
+        final List<Uri> pickedDlcs = new ArrayList<>(dlcUris);
 
         new Thread(new Runnable() {
             @Override public void run() {
                 String errorMsg = null;
                 ParcelFileDescriptor pfd = null;
+                ParcelFileDescriptor upfd = null;
                 try {
                     File marker = new File(root, MARKER_UNPACKING);
                     try (FileOutputStream fos = new FileOutputStream(marker)) {
@@ -339,45 +449,82 @@ public final class LauncherActivity extends Activity {
                     }
 
                     byte[] keysBytes = readKeys(pickedKeys);
+                    try (FileOutputStream kfos = new FileOutputStream(new File(root, "prod.keys"))) {
+                        kfos.write(keysBytes);
+                    } catch (IOException ignored) {
+                    }
                     pfd = getContentResolver().openFileDescriptor(pickedNsp, "r");
                     if (pfd == null) throw new IOException("Failed to open the NSP/XCI file.");
+
+                    NspExtractor.Progress prog = new NspExtractor.Progress() {
+                        private long lastUiMs = 0L;
+                        @Override
+                        public void onProgress(final String stage, final long doneBytes, final long totalBytes,
+                                               final int doneFiles, final int totalFiles) {
+                            long now = System.currentTimeMillis();
+                            if (doneBytes < totalBytes && now - lastUiMs < 120L) return;
+                            lastUiMs = now;
+                            final int pct = (totalBytes > 0)
+                                    ? (int) Math.min(1000L, (doneBytes * 1000L) / totalBytes)
+                                    : 0;
+                            final String msg;
+                            if (totalBytes > (100L << 20)) {
+                                msg = String.format("%s — %d/%d files (%.2f / %.2f GB)",
+                                        stage, doneFiles, totalFiles,
+                                        doneBytes / (1024.0 * 1024.0 * 1024.0),
+                                        totalBytes / (1024.0 * 1024.0 * 1024.0));
+                            } else if (totalBytes > (1L << 20)) {
+                                msg = String.format("%s — %.1f / %.1f MB",
+                                        stage, doneBytes / (1024.0 * 1024.0), totalBytes / (1024.0 * 1024.0));
+                            } else {
+                                msg = stage;
+                            }
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    progressBar.setProgress(pct);
+                                    progressLabel.setText(msg);
+                                }
+                            });
+                        }
+                    };
 
                     errorMsg = NspExtractor.nativeExtract(
                             pfd.getFd(),
                             keysBytes,
                             getAssets(),
                             root.getAbsolutePath(),
-                            new NspExtractor.Progress() {
-                                private long lastUiMs = 0L;
-                                @Override
-                                public void onProgress(final String stage, final long doneBytes, final long totalBytes,
-                                                       final int doneFiles, final int totalFiles) {
-                                    long now = System.currentTimeMillis();
-                                    if (doneBytes < totalBytes && now - lastUiMs < 120L) return;
-                                    lastUiMs = now;
-                                    final int pct = (totalBytes > 0)
-                                            ? (int) Math.min(1000L, (doneBytes * 1000L) / totalBytes)
-                                            : 0;
-                                    final String msg;
-                                    if (totalBytes > (100L << 20)) {
-                                        msg = String.format("%s — %d/%d files (%.2f / %.2f GB)",
-                                                stage, doneFiles, totalFiles,
-                                                doneBytes / (1024.0 * 1024.0 * 1024.0),
-                                                totalBytes / (1024.0 * 1024.0 * 1024.0));
-                                    } else if (totalBytes > (1L << 20)) {
-                                        msg = String.format("%s — %.1f / %.1f MB",
-                                                stage, doneBytes / (1024.0 * 1024.0), totalBytes / (1024.0 * 1024.0));
-                                    } else {
-                                        msg = stage;
-                                    }
-                                    runOnUiThread(new Runnable() {
-                                        @Override public void run() {
-                                            progressBar.setProgress(pct);
-                                            progressLabel.setText(msg);
-                                        }
-                                    });
+                            prog);
+
+                    if (errorMsg == null && pickedUpdate != null) {
+                        upfd = getContentResolver().openFileDescriptor(pickedUpdate, "r");
+                        if (upfd == null) throw new IOException("Failed to open the Update file.");
+                        String upRes = NspExtractor.nativeExtractUpdate(
+                                pfd.getFd(),
+                                upfd.getFd(),
+                                keysBytes,
+                                root.getAbsolutePath(),
+                                prog);
+                        if (upRes == null || !upRes.startsWith("OK:")) {
+                            errorMsg = (upRes != null && !upRes.isEmpty()) ? upRes : "Update installation failed.";
+                        }
+                    }
+
+                    if (errorMsg == null && !pickedDlcs.isEmpty()) {
+                        for (Uri dUri : pickedDlcs) {
+                            try (ParcelFileDescriptor dpfd = getContentResolver().openFileDescriptor(dUri, "r")) {
+                                if (dpfd == null) throw new IOException("Failed to open DLC file.");
+                                String dRes = NspExtractor.nativeExtractDlc(
+                                        dpfd.getFd(),
+                                        keysBytes,
+                                        root.getAbsolutePath(),
+                                        prog);
+                                if (dRes == null || !dRes.startsWith("OK:")) {
+                                    errorMsg = (dRes != null && !dRes.isEmpty()) ? dRes : "DLC installation failed.";
+                                    break;
                                 }
-                            });
+                            }
+                        }
+                    }
 
                     if (errorMsg == null) {
                         marker.delete();
@@ -388,6 +535,9 @@ public final class LauncherActivity extends Activity {
                 } catch (Exception e) {
                     errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
                 } finally {
+                    if (upfd != null) {
+                        try { upfd.close(); } catch (IOException ignored) {}
+                    }
                     if (pfd != null) {
                         try { pfd.close(); } catch (IOException ignored) {}
                     }

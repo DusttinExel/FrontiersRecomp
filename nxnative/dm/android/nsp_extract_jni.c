@@ -264,3 +264,106 @@ Java_org_nx2a_NspExtractor_nativeExtract(
 
     return (rc == 0) ? NULL : (*env)->NewStringUTF(env, err[0] ? err : "Unknown extraction error.");
 }
+
+__attribute__((visibility("default"))) JNIEXPORT jstring JNICALL
+Java_org_nx2a_NspExtractor_nativeExtractDlc(
+    JNIEnv *env,
+    jclass cls,
+    jint nsp_fd,
+    jbyteArray keys_arr,
+    jstring out_dir_j,
+    jobject cb_obj) {
+    (void)cls;
+    char err[512] = "";
+    if (!keys_arr || !out_dir_j) {
+        return (*env)->NewStringUTF(env, "Invalid DLC extraction arguments.");
+    }
+    const char *out_dir = (*env)->GetStringUTFChars(env, out_dir_j, NULL);
+    jsize keys_len = (*env)->GetArrayLength(env, keys_arr);
+    jbyte *keys_bytes = (*env)->GetByteArrayElements(env, keys_arr, NULL);
+    if (!out_dir || !keys_bytes || keys_len <= 0) {
+        if (keys_bytes) (*env)->ReleaseByteArrayElements(env, keys_arr, keys_bytes, JNI_ABORT);
+        if (out_dir) (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+        return (*env)->NewStringUTF(env, "Failed to read prod.keys or destination directory.");
+    }
+    jni_prog_ctx_t pctx = { .env = env, .cb_obj = cb_obj, .mid = NULL };
+    if (cb_obj) {
+        jclass cbc = (*env)->GetObjectClass(env, cb_obj);
+        if (cbc) {
+            pctx.mid = (*env)->GetMethodID(env, cbc, "onProgress", "(Ljava/lang/String;JJII)V");
+            (*env)->DeleteLocalRef(env, cbc);
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    int n_dlc = dm_nsp_extract_dlc(
+        (int)nsp_fd,
+        (const uint8_t *)keys_bytes,
+        (size_t)keys_len,
+        out_dir,
+        jni_progress_cb,
+        &pctx,
+        err,
+        sizeof(err));
+    (*env)->ReleaseByteArrayElements(env, keys_arr, keys_bytes, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+    if (n_dlc > 0) {
+        char ok[64];
+        snprintf(ok, sizeof(ok), "OK:%d", n_dlc);
+        return (*env)->NewStringUTF(env, ok);
+    }
+    return (*env)->NewStringUTF(env, err[0] ? err : "DLC installation failed.");
+}
+
+__attribute__((visibility("default"))) JNIEXPORT jstring JNICALL
+Java_org_nx2a_NspExtractor_nativeExtractUpdate(
+    JNIEnv *env,
+    jclass cls,
+    jint base_fd,
+    jint update_fd,
+    jbyteArray keys_arr,
+    jstring out_dir_j,
+    jobject cb_obj) {
+    (void)cls;
+    char err[512] = "";
+    if (!keys_arr || !out_dir_j) {
+        return (*env)->NewStringUTF(env, "Invalid update extraction arguments.");
+    }
+    const char *out_dir = (*env)->GetStringUTFChars(env, out_dir_j, NULL);
+    jsize keys_len = (*env)->GetArrayLength(env, keys_arr);
+    jbyte *keys_bytes = (*env)->GetByteArrayElements(env, keys_arr, NULL);
+    if (!out_dir || !keys_bytes || keys_len <= 0) {
+        if (keys_bytes) (*env)->ReleaseByteArrayElements(env, keys_arr, keys_bytes, JNI_ABORT);
+        if (out_dir) (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+        return (*env)->NewStringUTF(env, "Failed to read prod.keys or destination directory.");
+    }
+    jni_prog_ctx_t pctx = { .env = env, .cb_obj = cb_obj, .mid = NULL };
+    if (cb_obj) {
+        jclass cbc = (*env)->GetObjectClass(env, cb_obj);
+        if (cbc) {
+            pctx.mid = (*env)->GetMethodID(env, cbc, "onProgress", "(Ljava/lang/String;JJII)V");
+            (*env)->DeleteLocalRef(env, cbc);
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    int rc = dm_nsp_extract_update(
+        (int)base_fd,
+        (int)update_fd,
+        (const uint8_t *)keys_bytes,
+        (size_t)keys_len,
+        out_dir,
+        jni_progress_cb,
+        &pctx,
+        err,
+        sizeof(err));
+    (*env)->ReleaseByteArrayElements(env, keys_arr, keys_bytes, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+    if (rc >= 0) {
+        char ok[64];
+        snprintf(ok, sizeof(ok), "OK:%d", rc);
+        return (*env)->NewStringUTF(env, ok);
+    }
+    if (rc == -2) {
+        return (*env)->NewStringUTF(env, "NEED_BASE");
+    }
+    return (*env)->NewStringUTF(env, err[0] ? err : "Update installation failed.");
+}
