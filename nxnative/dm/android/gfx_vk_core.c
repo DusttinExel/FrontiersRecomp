@@ -325,6 +325,10 @@ void vk_init(void) {
         int ls_none = is_on(on, non, "VK_KHR_load_store_op_none") || is_on(on, non, "VK_EXT_load_store_op_none");
         V.has_store_none = v13 || ls_none;
         V.has_load_none = v14 || ls_none;
+        if (V.has_load_none && !strcmp(vk_driver_kind(), "mali") && (V.props.driverVersion >> 22) < 52u) {
+            V.has_load_none = 0;
+            VKLOG("Mali driver r%u (< r52): disabling VK_ATTACHMENT_LOAD_OP_NONE", V.props.driverVersion >> 22);
+        }
     }
     if (!V.has_imageless && !V.has_dynrender) die("[vk] the device has neither dynamic rendering nor imageless framebuffers with render pass 2: passes cannot be begun");
     if (!v13) VKLOG("Vulkan %u.%u device: %u extensions enabled for the features promoted to 1.2 / 1.3; dynamic rendering %s", VK_API_VERSION_MAJOR(V.props.apiVersion),
@@ -345,12 +349,14 @@ void vk_init(void) {
     VkPhysicalDeviceFeatures2 fx = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, ext_next};
     vkGetPhysicalDeviceFeatures2(V.pd, &fx);
     V.has_divisor = div_ext && fdv.vertexAttributeInstanceRateDivisor;
+    V.has_divisor_nonzero_first_inst = 1;
     if (!V.has_divisor) VKLOG("no vertexAttributeInstanceRateDivisor (%s): vertex streams stepping per N > 1 instances are read per instance", div_ext ? div_ext : "no vertex attribute divisor extension");
     else if (div_ext[3] == 'K') {   // the KHR one says whether a draw may start past instance 0 with such a stream (the EXT one always may)
         VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR dvp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
         VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dvp}; vkGetPhysicalDeviceProperties2(V.pd, &p2);
-        VKLOG("%svertex streams stepping per N instances: VK_KHR_vertex_attribute_divisor%s", dvp.supportsNonZeroFirstInstance ? "" : "[RED] ",
-              dvp.supportsNonZeroFirstInstance ? "" : ", without supportsNonZeroFirstInstance: a draw with such a stream past instance 0 reads elements counted from instance 0");
+        V.has_divisor_nonzero_first_inst = dvp.supportsNonZeroFirstInstance ? 1 : 0;
+        VKLOG("vertex streams stepping per N instances: VK_KHR_vertex_attribute_divisor%s",
+              dvp.supportsNonZeroFirstInstance ? "" : " (no supportsNonZeroFirstInstance: emulating via vertex buffer offset)");
     }
     // transform feedback (NVN BeginTransformFeedback; gfx_vk_exec.c xfb_*): Xenoblade Chronicles 3 captures particle state with it
     V.has_xfb = fxf.transformFeedback && has_ext(ex, ne, "VK_EXT_transform_feedback"); fxf.geometryStreams = 0;
@@ -402,7 +408,14 @@ void vk_init(void) {
       else if (pin) { V.sg_pin_stages = st; V.sg_pin = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, pin};
                       VKLOG("subgroups: stages %#x pinned to %u lanes (DM_VK_SUBGROUP_PIN)", st, pin); } }
     // enable: everything the shaders may use that the device has
-    VkPhysicalDeviceFeatures en = ff.features; en.robustBufferAccess = 0; en.shaderFloat64 = 0;
+    int robust_buf = 0;
+    { const char *e = getenv("DM_VK_ROBUST_BUF");
+      if (e && *e) robust_buf = atoi(e) != 0;
+      else robust_buf = !strcmp(vk_driver_kind(), "mali"); }
+    VkPhysicalDeviceFeatures en = ff.features;
+    en.robustBufferAccess = (robust_buf && ff.features.robustBufferAccess) ? VK_TRUE : VK_FALSE;
+    en.shaderFloat64 = 0;
+    if (en.robustBufferAccess) VKLOG("enabling robustBufferAccess (%s)", vk_driver_kind());
     f12.bufferDeviceAddressCaptureReplay = 0; f12.bufferDeviceAddressMultiDevice = 0;
     featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[1] = featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)[2] = 0;   // (its extension's: the same two)
     f13.robustImageAccess = 0;

@@ -1819,20 +1819,143 @@ static uint32_t *spv_dual(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     memcpy(&o[at + 8], &w[at + 4], (size_t)(nw - at - 4) * 4); *onw = nw + 4;
     return o;
 }
+static uint32_t *spv_vs_depth_neg1(const uint32_t *w, uint32_t nw, uint32_t *onw) {
+    if (!w || nw < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return NULL;
+    uint32_t bound = w[3], fn = nw;
+    uint32_t *ptr_pointee = calloc(bound, sizeof *ptr_pointee);
+    if (!ptr_pointee) return NULL;
+    uint32_t entry_fn = 0, bare_pos_var = 0, pos_struct = 0, pos_mem = 0;
+    int has_pos_mem = 0, is_struct = 0;
+    uint32_t pos_var = 0, f32 = 0, i32 = 0, u32 = 0, ptr_out_f32 = 0;
+    uint32_t c_half = 0, c_2 = 0, c_3 = 0, c_pos_mem = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!n || i + n > nw) { free(ptr_pointee); return NULL; }
+        if (op == 54) { fn = i; break; }
+        if (op == 15 && n >= 4 && w[i + 1] == 0 && !entry_fn) entry_fn = w[i + 2];
+        else if (op == 71 && n == 4 && w[i + 2] == 11 && w[i + 3] == 0) bare_pos_var = w[i + 1];
+        else if (op == 72 && n == 5 && w[i + 3] == 11 && w[i + 4] == 0) {
+            pos_struct = w[i + 1]; pos_mem = w[i + 2]; has_pos_mem = 1;
+        } else if (op == 22 && n == 3 && w[i + 2] == 32) f32 = w[i + 1];
+        else if (op == 21 && n == 4 && w[i + 2] == 32 && w[i + 3] == 1) i32 = w[i + 1];
+        else if (op == 21 && n == 4 && w[i + 2] == 32 && w[i + 3] == 0) u32 = w[i + 1];
+        else if (op == 32 && n == 4 && w[i + 2] == 3 && w[i + 1] < bound) {
+            ptr_pointee[w[i + 1]] = w[i + 3];
+            if (f32 && w[i + 3] == f32) ptr_out_f32 = w[i + 1];
+        } else if (op == 59 && n >= 4 && w[i + 3] == 3 && w[i + 1] < bound) {
+            if (bare_pos_var && w[i + 2] == bare_pos_var) { pos_var = w[i + 2]; is_struct = 0; }
+            else if (has_pos_mem && ptr_pointee[w[i + 1]] == pos_struct) { pos_var = w[i + 2]; is_struct = 1; }
+        }
+        i += n;
+    }
+    if (!entry_fn || !pos_var || !f32) { free(ptr_pointee); return NULL; }
+    if (!ptr_out_f32) {
+        for (uint32_t i = 5; i < fn;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
+            if (op == 32 && n == 4 && w[i + 2] == 3 && w[i + 3] == f32) { ptr_out_f32 = w[i + 1]; break; }
+            i += n;
+        }
+    }
+    uint32_t idx_ty = i32 ? i32 : u32;
+    for (uint32_t i = 5; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
+        if (op == 43 && n == 4) {
+            if (w[i + 1] == f32 && w[i + 3] == 0x3f000000u) c_half = w[i + 2];
+            else if (idx_ty && w[i + 1] == idx_ty) {
+                if (w[i + 3] == 2u) c_2 = w[i + 2];
+                if (w[i + 3] == 3u) c_3 = w[i + 2];
+                if (is_struct && w[i + 3] == pos_mem) c_pos_mem = w[i + 2];
+            }
+        }
+        i += n;
+    }
+    uint32_t dec[32], nd = 0;
+    if (!idx_ty) {
+        idx_ty = bound++;
+        dec[nd++] = 4u << 16 | 21u; dec[nd++] = idx_ty; dec[nd++] = 32u; dec[nd++] = 1u;
+    }
+    if (!ptr_out_f32) {
+        ptr_out_f32 = bound++;
+        dec[nd++] = 4u << 16 | 32u; dec[nd++] = ptr_out_f32; dec[nd++] = 3u; dec[nd++] = f32;
+    }
+    if (!c_half) {
+        c_half = bound++;
+        dec[nd++] = 4u << 16 | 43u; dec[nd++] = f32; dec[nd++] = c_half; dec[nd++] = 0x3f000000u;
+    }
+    if (!c_2) {
+        c_2 = bound++;
+        dec[nd++] = 4u << 16 | 43u; dec[nd++] = idx_ty; dec[nd++] = c_2; dec[nd++] = 2u;
+    }
+    if (!c_3) {
+        c_3 = bound++;
+        dec[nd++] = 4u << 16 | 43u; dec[nd++] = idx_ty; dec[nd++] = c_3; dec[nd++] = 3u;
+    }
+    if (is_struct && !c_pos_mem) {
+        if (pos_mem == 2u) c_pos_mem = c_2;
+        else if (pos_mem == 3u) c_pos_mem = c_3;
+        else {
+            c_pos_mem = bound++;
+            dec[nd++] = 4u << 16 | 43u; dec[nd++] = idx_ty; dec[nd++] = c_pos_mem; dec[nd++] = pos_mem;
+        }
+    }
+    uint32_t nret = 0; int in_entry = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!n || i + n > nw) { free(ptr_pointee); return NULL; }
+        if (op == 54 && n >= 3 && w[i + 2] == entry_fn) in_entry = 1;
+        else if (op == 56) in_entry = 0;
+        else if (in_entry && op == 253) nret++;
+        i += n;
+    }
+    if (!nret) { free(ptr_pointee); return NULL; }
+    uint32_t *out = malloc((size_t)(nw + nd + nret * 34u) * sizeof *out);
+    if (!out) { free(ptr_pointee); return NULL; }
+    uint32_t no = 0;
+    memcpy(out, w, (size_t)fn * 4); no += fn;
+    if (nd) { memcpy(out + no, dec, (size_t)nd * 4); no += nd; }
+    in_entry = 0;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
+        if (op == 54 && n >= 3 && w[i + 2] == entry_fn) in_entry = 1;
+        else if (op == 56) in_entry = 0;
+        else if (in_entry && op == 253) {
+            uint32_t pz = bound++, pw = bound++, zv = bound++, wv = bound++, sv = bound++, hv = bound++;
+            if (is_struct) {
+                out[no++] = 6u << 16 | 65u; out[no++] = ptr_out_f32; out[no++] = pz; out[no++] = pos_var; out[no++] = c_pos_mem; out[no++] = c_2;
+                out[no++] = 6u << 16 | 65u; out[no++] = ptr_out_f32; out[no++] = pw; out[no++] = pos_var; out[no++] = c_pos_mem; out[no++] = c_3;
+            } else {
+                out[no++] = 5u << 16 | 65u; out[no++] = ptr_out_f32; out[no++] = pz; out[no++] = pos_var; out[no++] = c_2;
+                out[no++] = 5u << 16 | 65u; out[no++] = ptr_out_f32; out[no++] = pw; out[no++] = pos_var; out[no++] = c_3;
+            }
+            out[no++] = 4u << 16 | 61u; out[no++] = f32; out[no++] = zv; out[no++] = pz;
+            out[no++] = 4u << 16 | 61u; out[no++] = f32; out[no++] = wv; out[no++] = pw;
+            out[no++] = 5u << 16 | 129u; out[no++] = f32; out[no++] = sv; out[no++] = zv; out[no++] = wv;
+            out[no++] = 5u << 16 | 133u; out[no++] = f32; out[no++] = hv; out[no++] = sv; out[no++] = c_half;
+            out[no++] = 3u << 16 | 62u; out[no++] = pz; out[no++] = hv;
+        }
+        memcpy(out + no, w + i, (size_t)n * 4); no += n;
+        i += n;
+    }
+    out[3] = bound; *onw = no;
+    free(ptr_pointee);
+    return out;
+}
 static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi);
 VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     VkShaderModule m = vk_shader_module_(s, um, im, xo, fd, vi); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[3] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return m; }
 static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) {
-    int dual = fd >> 1 & 1; fd &= 1;   // fd bit 1: the dual-source variant
+    int neg1 = (fd >> 2) & 1; int dual = (fd >> 1) & 1; fd &= 1;   // fd bit 1: dual-source; bit 2: [-1,1] clip depth
     if (fd && (s->stage != 1 || s->depth_repl)) fd = 0;
     if (dual && s->stage != 1) dual = 0;
-    if (!(um | im | xo | (uint32_t)fd | (uint32_t)dual | vi)) return s->mod;
+    if (neg1 && s->stage != 0) neg1 = 0;
+    int vfd = fd | (dual << 1) | (neg1 << 2);
+    if (!(um | im | xo | (uint32_t)vfd | vi)) return s->mod;
     if (!vi && xo == 1u << 31) {   // DM_VK_SPV_ALT
         pthread_mutex_lock(&g_sh_mu); for (int i = 0; i < s->nvar; i++) if (s->var[i].um == 0 && s->var[i].im == 0 && s->var[i].xo == xo) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
         VkShaderModule m = alt_module(s); if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){0, 0, xo, 0, m}; pthread_mutex_unlock(&g_sh_mu); return m; }
     xo &= ~(1u << 31);
     pthread_mutex_lock(&g_sh_mu);
-    for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == (fd | dual << 1) && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
+    for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == vfd && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
     uint32_t *tmp_spv = NULL; const uint32_t *src_spv = s->spv; uint32_t src_nw = s->nspv;
     if (!src_spv) {
         const bent *e = g_bundle ? find(s->key) : NULL;
@@ -1840,7 +1963,7 @@ static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im,
         pthread_mutex_unlock(&g_sh_mu);
         uint32_t bnw = 0, *bw = bundle_spv(e, &bnw);
         pthread_mutex_lock(&g_sh_mu);
-        for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == (fd | dual << 1) && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); free(bw); return m; }
+        for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == vfd && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); free(bw); return m; }
         if (!bw) { pthread_mutex_unlock(&g_sh_mu); return vi ? VK_NULL_HANDLE : s->mod; }
         if (s->spv) { free(bw); src_spv = s->spv; src_nw = s->nspv; }
         else { tmp_spv = shader_patch_spv(s, bw, &bnw, s->stage, s->key, 0); src_spv = tmp_spv; src_nw = bnw; }
@@ -1853,15 +1976,16 @@ static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im,
     if (fd && (w || !(nb || xo))) { uint32_t n2 = 0, *w2 = spv_frag_depth(w ? w : src_spv, nw, &n2); free(w); w = w2; nw = n2; }
     if (dual && (w || !(nb || xo || fd))) { uint32_t n2 = 0, *w2 = spv_dual(w ? w : src_spv, nw, &n2); free(w); w = w2; nw = n2; }
     if (vi && (w || !(nb || xo || fd || dual))) { uint32_t n2 = 0, *w2 = spv_vertex_signedness(w ? w : src_spv, nw, vi, &n2); free(w); w = w2; nw = n2; }
+    if (neg1 && (w || !(nb || xo || fd || dual || vi))) { uint32_t n2 = 0, *w2 = spv_vs_depth_neg1(w ? w : src_spv, nw, &n2); free(w); w = w2; nw = n2; }
     free(tmp_spv);
     if (w) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
-        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = vi ? VK_NULL_HANDLE : s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual); }
-        else VKLOG("shader %016llx: variant for bindings %#llx (uint texels) %#llx (int texels), outputs added %#x, fragment depth written %d, dual source %d", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual);
+        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = vi ? VK_NULL_HANDLE : s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, neg1 %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, neg1); }
+        else VKLOG("shader %016llx: variant for bindings %#llx (uint texels) %#llx (int texels), outputs added %#x, fragment depth written %d, dual source %d, neg1 %d", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, neg1);
         free(w); }
-    else VKLOG("[RED] shader %016llx: no variant could be made (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual);
+    else VKLOG("[RED] shader %016llx: no variant could be made (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, neg1 %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, neg1);
     // A base module with incompatible vertex types cannot be submitted as a fallback.
     if (vi && !m) { pthread_mutex_unlock(&g_sh_mu); return VK_NULL_HANDLE; }
-    if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){um, im, xo, fd | dual << 1, m, vi};
+    if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){um, im, xo, vfd, m, vi};
     pthread_mutex_unlock(&g_sh_mu);
     return m;
 }

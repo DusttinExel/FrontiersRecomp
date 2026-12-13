@@ -30,9 +30,10 @@ static uint32_t *spv_vertex_signedness(const uint32_t *w, uint32_t nw, uint64_t 
     if (old > UINT32_MAX - SPV_VERTEX_TYPES) return NULL;
     spv_vtype *ty = calloc(old + SPV_VERTEX_TYPES, sizeof *ty);
     uint8_t *loc = calloc(old, sizeof *loc);
-    uint32_t *changed = calloc(old, sizeof *changed), dec[4 * SPV_VERTEX_TYPES], *out = NULL;
+    uint32_t *changed = calloc(old, sizeof *changed), *bc_src = calloc(old, sizeof *bc_src), *bc_ty = calloc(old, sizeof *bc_ty);
+    uint32_t dec[4 * SPV_VERTEX_TYPES], *out = NULL;
     uint32_t loads = 0;
-    if (!ty || !loc || !changed) goto fail;
+    if (!ty || !loc || !changed || !bc_src || !bc_ty) goto fail;
     for (uint32_t i = 5; i < nw;) {
         uint32_t n = w[i] >> 16, op = w[i] & 65535;
         if (!n || i + n > nw) goto fail;
@@ -92,16 +93,21 @@ static uint32_t *spv_vertex_signedness(const uint32_t *w, uint32_t nw, uint64_t 
     for (uint32_t i = fn; i < nw;) {
         uint32_t n = w[i] >> 16, op = w[i] & 65535, at = no;
         memcpy(out + no, w + i, n * 4); no += n;
+        if (op == 124 && n == 4 && w[i+3] < old && bc_src[w[i+3]]) {
+            if (w[i+1] == bc_ty[w[i+3]]) out[at] = (4u << 16) | 83u;
+            out[at + 3] = bc_src[w[i+3]];
+        }
         if ((op == 65 || op == 66) && changed[w[i+2]]) out[at+1] = changed[w[i+2]];
         if (op == 61 && n >= 4 && w[i+3] < old && changed[w[i+3]]) {
             uint32_t value = bound++, nt = ty[changed[w[i+3]]].b;
             out[at+1] = nt; out[at+2] = value;
             out[no++] = 4u << 16 | 124; out[no++] = w[i+1]; out[no++] = w[i+2]; out[no++] = value;
+            if (w[i+2] < old) { bc_src[w[i+2]] = value; bc_ty[w[i+2]] = nt; }
         }
         i += n;
     }
     out[3] = bound; *onw = no;
-    free(ty); free(loc); free(changed); return out;
+    free(ty); free(loc); free(changed); free(bc_src); free(bc_ty); return out;
 fail:
-    free(ty); free(loc); free(changed); free(out); return NULL;
+    free(ty); free(loc); free(changed); free(bc_src); free(bc_ty); free(out); return NULL;
 }

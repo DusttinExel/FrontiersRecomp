@@ -6,6 +6,7 @@
 extern uint64_t g_cmd_gen;
 static struct { uint64_t gen; VkViewport vp; VkRect2D sc; float bc[4]; int sm[2], sw[2], sr[2], line, stencil; p_poly_offset po; VkPipelineLayout lay; uint32_t nsets, ndofs;
                 VkDescriptorSet sets[5]; uint32_t dofs[3 * 96]; VkBuffer vb[17]; VkDeviceSize vo[17]; VkBuffer ib; VkDeviceSize io; VkIndexType it; } g_bc;
+static int g_div_binst_zero;
 
 static int bc_fresh(void) { if (g_bc.gen != g_cmd_gen || g_x_nobc || g_bc_stale) { g_bc_stale = 0; memset(&g_bc, 0, sizeof g_bc); g_bc.gen = g_cmd_gen; g_bc.it = (VkIndexType)-1; g_dyn_dirty = DYN_ALL; return 1; } return 0; }
 #define BC_SAME(field, val) (!fresh && !memcmp(&g_bc.field, &(val), sizeof g_bc.field))
@@ -213,6 +214,7 @@ static int cross_chunk_stage(uint64_t addr, uint64_t size, VkBuffer *buf_out, Vk
     return 1;
 }
 static int prepare_draw(int prim, int indexed) {
+    g_div_binst_zero = 0;
     // DM_VK_CB_DRAWS (read every submission, default 128, 0 = never): the replay is cut every that many draws and what is recorded goes to the GPU at once
     // (vk_cmd_split), so the GPU works on the frame while the rest is replayed instead of after all of it: NEO's Scramble Crossing 36.7 → 15.7 ms a frame
     g_cb_draws++;   // the cut itself happens between passes (begin_pass); inside one only with DM_VK_PASS_SPLIT (below): a pass cut in two stores and reloads its attachments
@@ -480,6 +482,16 @@ have_pipeline:
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, (uint32_t)nsets, sets, ndofs, dall);
             g_bc.lay = layout; g_bc.nsets = (uint32_t)nsets; g_bc.ndofs = ndofs; memcpy(g_bc.sets, sets, sizeof *sets * (size_t)nsets); memcpy(g_bc.dofs, dall, sizeof *dall * ndofs); } }
     // vertex buffers: single-lookup pool resolution + batched contiguous vkCmdBindVertexBuffers
+    if (!V.has_divisor_nonzero_first_inst && g_draw_binst > 0) {
+        for (uint32_t i = 0; i < nbind; i++) {
+            if (!(binds[i] & 0x80u) && S.vstream[binds[i] & 0x7fu].divisor > 1) {
+                g_div_binst_zero = 1;
+                static int logged;
+                if (!logged++) VKLOG("divisor non-zero firstInstance workaround active (base_instance=%u)", g_draw_binst);
+                break;
+            }
+        }
+    }
     if (!(dbg_draw() & 2) && nbind) {
         int fresh = bc_fresh();
         uint32_t run_first = 0, run_cnt = 0;
@@ -487,10 +499,18 @@ have_pipeline:
         for (uint32_t i = 0; i < nbind; i++) {
             uint32_t b = binds[i] & 0x7fu; VkBuffer buf; VkDeviceSize off; vkpool_t *vp = NULL;
             if (binds[i] & 0x80u) { buf = vk_default_attribute_buffer(); off = 0; }
-            else if (!vk_buf_pool_at(S.vbuf[b].address, 1, &buf, &off, &vp)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
-            else if (S.vbuf[b].size && vp && S.vbuf[b].address + S.vbuf[b].size > vp->hi && vp->hi < vp->end) {
-                vk_cross(2, S.vbuf[b].address, S.vbuf[b].size, vp);
-                cross_chunk_stage(S.vbuf[b].address, S.vbuf[b].size, &buf, &off);
+            else {
+                uint64_t addr = S.vbuf[b].address, sz = S.vbuf[b].size;
+                if (g_div_binst_zero && S.vstream[b].divisor > 0) {
+                    uint64_t adv = (uint64_t)(g_draw_binst / S.vstream[b].divisor) * (uint64_t)S.vstream[b].stride;
+                    addr += adv;
+                    if (sz > adv) sz -= adv; else sz = 0;
+                }
+                if (!vk_buf_pool_at(addr, 1, &buf, &off, &vp)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
+                else if (sz && vp && addr + sz > vp->hi && vp->hi < vp->end) {
+                    vk_cross(2, addr, sz, vp);
+                    cross_chunk_stage(addr, sz, &buf, &off);
+                }
             }
             if (g_var_now == 5) { buf = vk_zero_buffer(); off = 0; }
             if (b < 17 && (fresh || g_bc.vb[b] != buf || g_bc.vo[b] != off)) {

@@ -53,6 +53,7 @@ typedef struct {
     VkPipelineCache pcache;
     int has_bc, has_astc, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list, has_store_none, has_load_none;
     int has_divisor;       // vertexAttributeInstanceRateDivisor (VK_EXT_vertex_attribute_divisor or the KHR one): streams stepping per N instances (build_pipeline)
+    int has_divisor_nonzero_first_inst;
     int has_clip_distance, has_cull_distance; // core shader features copied from VkPhysicalDeviceFeatures; SPIR-V BuiltIns require these when used
     int has_lsfg_features; // Vulkan 1.2 shaderFloat16 + scalarBlockLayout + storageImageExtendedFormats/WriteWithoutFormat (lsfg)
     float max_aniso;

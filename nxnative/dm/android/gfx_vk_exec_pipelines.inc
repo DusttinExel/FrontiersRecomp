@@ -407,8 +407,13 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     if (stg[0]) xo[0] = (stg[2] ? stg[2]->in_locs : fs ? fs->in_locs : 0) & ~stg[0]->out_locs;
     if (stg[2]) xo[2] = (fs ? fs->in_locs : 0) & ~stg[2]->out_locs;
     for (int i = 0; i < 3; i++) if (stg[i] && !(i == 1 && k->raster_discard)) {
+        int fd_flags = i == 1 ? ((k->fdz ? 1 : 0) | (k->dual ? 2 : 0)) : (i == 0 && !stg[2] && k->clip_neg1 && !V.has_depth_clip_ctl ? 4 : 0);
+        if (fd_flags == 4) {
+            static int logged_neg1;
+            if (!logged_neg1++) VKLOG("depth_clip_control unsupported: emulating [-1,1] clip depth in vertex shader %016llx", (unsigned long long)stg[0]->key);
+        }
         VkShaderModule mod = i == 2 && k->gs_split ? stg[i]->gs_mod[k->gs_split - 1] :
-            vk_shader_module(stg[i], k->um[i], k->im[i], k->alt && !k->um[i] && !k->im[i] && !xo[i] ? 1u << 31 : xo[i], i == 1 ? (k->fdz ? 1 : 0) | (k->dual ? 2 : 0) : 0, i == 0 ? vi_flip : 0);
+            vk_shader_module(stg[i], k->um[i], k->im[i], k->alt && !k->um[i] && !k->im[i] && !xo[i] ? 1u << 31 : xo[i], fd_flags, i == 0 ? vi_flip : 0);
         if (!mod) {
             VKLOG("[RED] missing shader %016llx, stage %d, vertex mask %#llx", (unsigned long long)stg[i]->key, i, (unsigned long long)vi_flip);
             build_end(bs);
