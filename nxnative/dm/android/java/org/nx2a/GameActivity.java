@@ -355,6 +355,7 @@ public class GameActivity extends NativeActivity {
                     bpfd != null ? bpfd.getFd() : -1,
                     upfd.getFd(),
                     keysBytes,
+                    getAssets(),
                     root.getAbsolutePath(),
                     null);
             if ("NEED_BASE".equals(res) && baseUri == null) {

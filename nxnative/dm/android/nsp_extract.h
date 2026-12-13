@@ -84,13 +84,15 @@ int dm_nsp_extract_dlc(
     size_t err_cap);
 
 // Extract Update (Patch BKTR) RomFS delta for Program 0 / Program 1 over <out_dir>/RomFS and <out_dir>/program1/RomFS
-// while keeping v1.0.0 ExeFS mods intact. If base_fd < 0 and the update file does not also contain Base NCAs,
+// and upgrade ExeFS mods when matching SXMP patches are available. If base_fd < 0 and the update file does not also contain Base NCAs,
 // returns -2 ("BASE_REQUIRED"). Returns updated file count (>= 0) on success, -1 on error.
 int dm_nsp_extract_update(
     int base_fd,
     int update_fd,
     const uint8_t *keys_buf,
     size_t keys_len,
+    const uint8_t *sxmp_buf,
+    size_t sxmp_len,
     const char *out_dir,
     dm_extract_progress_fn cb,
     void *cb_ctx,

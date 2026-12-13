@@ -28,8 +28,13 @@ public final class NspExtractor {
             int baseFd,
             int updateFd,
             byte[] keysBytes,
+            AssetManager assets,
             String outDir,
             Progress callback);
+
+    public static native String nativeSyncShaders(
+            AssetManager assets,
+            String outDir);
 
     private NspExtractor() {}
 }

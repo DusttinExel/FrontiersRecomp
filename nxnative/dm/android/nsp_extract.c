@@ -852,6 +852,158 @@ static int nca_read_raw_ctr(
     return 0;
 }
 
+static uint32_t bktr_find_entry(const romfs_src_t *s, uint64_t virt_off) {
+    uint32_t lo = 0, hi = s->num_entries;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->entries[mid].virt_off <= virt_off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static uint32_t bktr_find_reloc(const romfs_src_t *s, uint64_t sec_off) {
+    uint32_t lo = 0, hi = s->num_reloc;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->reloc[mid].virt_off <= sec_off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static uint32_t bktr_find_sub(const romfs_src_t *s, uint64_t off) {
+    uint32_t lo = 0, hi = s->num_sub;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->sub[mid].offset <= off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int romfs_read_raw(romfs_src_t *s, uint64_t l5_rel_off, uint8_t *dst, size_t len, char *err, size_t err_cap) {
+    if (!s->is_patch) {
+        return nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
+                                s->data_base + l5_rel_off, dst, len, err, err_cap);
+    }
+    size_t done = 0;
+    while (done < len) {
+        uint64_t sec_cur = s->l5_off + l5_rel_off + done;
+        uint32_t ridx = bktr_find_reloc(s, sec_cur);
+        const bktr_reloc_entry_t *re = &s->reloc[ridx];
+        uint64_t next_virt = s->reloc[ridx + 1].virt_off;
+        if (sec_cur < re->virt_off || sec_cur >= next_virt) {
+            set_err(err, err_cap, "BKTR relocation out of range at %" PRIu64 ".", sec_cur);
+            return -1;
+        }
+        size_t take = (size_t)(next_virt - sec_cur);
+        if (take > len - done) take = len - done;
+        uint64_t phys = re->phys_off + (sec_cur - re->virt_off);
+        if (re->source == 0) {
+            if (!s->base_src) {
+                set_err(err, err_cap, "Missing base RomFS for BKTR update.");
+                return -1;
+            }
+            if (nca_read_raw_ctr(s->base_src->nsp_fd, s->base_src->nca_file_off, s->base_src->encrypted,
+                                 &s->base_src->aes_ctr, s->base_src->ctr_hi,
+                                 s->base_src->sec_rel_off + phys, dst + done, take, err, err_cap) != 0) {
+                return -1;
+            }
+        } else {
+            size_t p_done = 0;
+            while (p_done < take) {
+                uint64_t pcur = phys + p_done;
+                uint32_t sidx = bktr_find_sub(s, pcur);
+                const bktr_sub_entry_t *se = &s->sub[sidx];
+                uint64_t snext = s->sub[sidx + 1].offset;
+                if (pcur < se->offset || pcur >= snext) {
+                    set_err(err, err_cap, "BKTR subsection out of range at %" PRIu64 ".", pcur);
+                    return -1;
+                }
+                size_t stake = (size_t)(snext - pcur);
+                if (stake > take - p_done) stake = take - p_done;
+                uint8_t ctr_ex[8];
+                memcpy(ctr_ex, s->ctr_hi, 8);
+                // ctr_hi is reversed from fs_hdr[0x140..0x147]: [0..3]=sec_ctr, [4..7]=generation
+                ctr_ex[4] = (uint8_t)((se->generation >> 24) & 0xff);
+                ctr_ex[5] = (uint8_t)((se->generation >> 16) & 0xff);
+                ctr_ex[6] = (uint8_t)((se->generation >> 8) & 0xff);
+                ctr_ex[7] = (uint8_t)(se->generation & 0xff);
+                if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, 1, &s->aes_ctr, ctr_ex,
+                                     s->sec_rel_off + pcur, dst + done + p_done, stake, err, err_cap) != 0) {
+                    return -1;
+                }
+                p_done += stake;
+            }
+        }
+        done += take;
+    }
+    return 0;
+}
+
+static int romfs_src_init_comp_bktr(romfs_src_t *s, const uint8_t fs_hdr[0x200], char *err, size_t err_cap) {
+    uint64_t bkt_off = rd64(fs_hdr + 0x178);
+    uint64_t bkt_sz  = rd64(fs_hdr + 0x180);
+    if (bkt_sz == 0 || memcmp(fs_hdr + 0x188, "BKTR", 4) != 0) return 0;
+
+    uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
+    if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR header."); return -1; }
+    if (romfs_read_raw(s, bkt_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
+        free(hdr_node);
+        return -1;
+    }
+    uint32_t node_cnt = rd32(hdr_node + 4);
+    uint64_t end_off  = rd64(hdr_node + 8);
+    free(hdr_node);
+
+    if (node_cnt == 0 || node_cnt > 2046 || (uint64_t)(node_cnt + 1) * BKTR_NODE_SZ > bkt_sz) {
+        set_err(err, err_cap, "Unsupported BKTR compression table (node_cnt=%u).", node_cnt);
+        return -1;
+    }
+    size_t nodes_bytes = (size_t)node_cnt * BKTR_NODE_SZ;
+    uint8_t *nodes_buf = malloc(nodes_bytes);
+    if (!nodes_buf) { set_err(err, err_cap, "Out of memory for BKTR table."); return -1; }
+    if (romfs_read_raw(s, bkt_off + BKTR_NODE_SZ, nodes_buf, nodes_bytes, err, err_cap) != 0) {
+        free(nodes_buf);
+        return -1;
+    }
+    uint32_t max_entries = node_cnt * ((BKTR_NODE_SZ - 16) / 24);
+    s->entries = malloc((size_t)(max_entries + 1) * sizeof(bktr_entry_t));
+    if (!s->entries) {
+        free(nodes_buf);
+        set_err(err, err_cap, "Out of memory for BKTR entries.");
+        return -1;
+    }
+    uint32_t total = 0;
+    for (uint32_t ni = 0; ni < node_cnt; ni++) {
+        const uint8_t *nb = nodes_buf + (size_t)ni * BKTR_NODE_SZ;
+        uint32_t ecnt = rd32(nb + 4);
+        if (ecnt > (BKTR_NODE_SZ - 16) / 24) {
+            free(nodes_buf);
+            romfs_src_free(s);
+            set_err(err, err_cap, "Corrupted BKTR node %u (cnt=%u).", ni, ecnt);
+            return -1;
+        }
+        for (uint32_t j = 0; j < ecnt; j++) {
+            const uint8_t *eb = nb + 16 + (size_t)j * 24;
+            s->entries[total].virt_off  = rd64(eb + 0);
+            s->entries[total].phys_off  = rd64(eb + 8);
+            s->entries[total].comp_type = eb[16];
+            s->entries[total].phys_size = rd32(eb + 20);
+            total++;
+        }
+    }
+    free(nodes_buf);
+    s->entries[total].virt_off = end_off;
+    s->entries[total].phys_off = 0;
+    s->entries[total].phys_size = 0;
+    s->entries[total].comp_type = 0;
+    s->num_entries = total;
+    s->is_bktr = 1;
+    return 0;
+}
+
 static int romfs_src_init(
     romfs_src_t *s,
     int nsp_fd,
@@ -886,107 +1038,43 @@ static int romfs_src_init(
     s->data_base = sec_rel_off + l5_off;
     s->ivfc_l5_size = l5_sz;
 
-    uint64_t bkt_off = rd64(fs_hdr + 0x178);
-    uint64_t bkt_sz  = rd64(fs_hdr + 0x180);
-    if (bkt_sz > 0 && memcmp(fs_hdr + 0x188, "BKTR", 4) == 0) {
-        uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
-        if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR header."); return -1; }
-        if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, &s->aes_ctr, s->ctr_hi,
-                             s->data_base + bkt_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
-            free(hdr_node);
-            return -1;
-        }
-        uint32_t node_cnt = rd32(hdr_node + 4);
-        uint64_t end_off  = rd64(hdr_node + 8);
-        free(hdr_node);
-
-        if (node_cnt == 0 || node_cnt > 2046 || (uint64_t)(node_cnt + 1) * BKTR_NODE_SZ > bkt_sz) {
-            set_err(err, err_cap, "Unsupported BKTR compression table (node_cnt=%u).", node_cnt);
-            return -1;
-        }
-        size_t nodes_bytes = (size_t)node_cnt * BKTR_NODE_SZ;
-        uint8_t *nodes_buf = malloc(nodes_bytes);
-        if (!nodes_buf) { set_err(err, err_cap, "Out of memory for BKTR table."); return -1; }
-        if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, &s->aes_ctr, s->ctr_hi,
-                             s->data_base + bkt_off + BKTR_NODE_SZ, nodes_buf, nodes_bytes, err, err_cap) != 0) {
-            free(nodes_buf);
-            return -1;
-        }
-        uint32_t max_entries = node_cnt * ((BKTR_NODE_SZ - 16) / 24);
-        s->entries = malloc((size_t)(max_entries + 1) * sizeof(bktr_entry_t));
-        if (!s->entries) {
-            free(nodes_buf);
-            set_err(err, err_cap, "Out of memory for BKTR entries.");
-            return -1;
-        }
-        uint32_t total = 0;
-        for (uint32_t ni = 0; ni < node_cnt; ni++) {
-            const uint8_t *nb = nodes_buf + (size_t)ni * BKTR_NODE_SZ;
-            uint32_t ecnt = rd32(nb + 4);
-            if (ecnt > (BKTR_NODE_SZ - 16) / 24) {
-                free(nodes_buf);
-                romfs_src_free(s);
-                set_err(err, err_cap, "Corrupted BKTR node %u (cnt=%u).", ni, ecnt);
-                return -1;
-            }
-            for (uint32_t j = 0; j < ecnt; j++) {
-                const uint8_t *eb = nb + 16 + (size_t)j * 24;
-                s->entries[total].virt_off  = rd64(eb + 0);
-                s->entries[total].phys_off  = rd64(eb + 8);
-                s->entries[total].comp_type = eb[16];
-                s->entries[total].phys_size = rd32(eb + 20);
-                total++;
-            }
-        }
-        free(nodes_buf);
-        s->entries[total].virt_off = end_off;
-        s->entries[total].phys_off = 0;
-        s->entries[total].phys_size = 0;
-        s->entries[total].comp_type = 0;
-        s->num_entries = total;
-        s->is_bktr = 1;
-    }
-    return 0;
+    return romfs_src_init_comp_bktr(s, fs_hdr, err, err_cap);
 }
 
-static uint32_t bktr_find_entry(const romfs_src_t *s, uint64_t virt_off) {
-    uint32_t lo = 0, hi = s->num_entries;
-    while (lo + 1 < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (s->entries[mid].virt_off <= virt_off) lo = mid;
-        else hi = mid;
-    }
-    return lo;
-}
-
-static uint32_t bktr_find_reloc(const romfs_src_t *s, uint64_t sec_off) {
-    uint32_t lo = 0, hi = s->num_reloc;
-    while (lo + 1 < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (s->reloc[mid].virt_off <= sec_off) lo = mid;
-        else hi = mid;
-    }
-    return lo;
-}
-
-static uint32_t bktr_find_sub(const romfs_src_t *s, uint64_t off) {
-    uint32_t lo = 0, hi = s->num_sub;
-    while (lo + 1 < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (s->sub[mid].offset <= off) lo = mid;
-        else hi = mid;
-    }
-    return lo;
-}
-
-static int romfs_patch_touches(const romfs_src_t *s, uint64_t virt_off, uint64_t size) {
+static int romfs_raw_patch_touches(const romfs_src_t *s, uint64_t l5_rel_off, uint64_t size) {
     if (!s || !s->is_patch || !s->reloc || s->num_reloc == 0 || size == 0) return 1;
-    uint64_t a = s->l5_off + virt_off;
+    uint64_t a = s->l5_off + l5_rel_off;
     uint64_t b = a + size;
     uint32_t i = bktr_find_reloc(s, a);
     while (i < s->num_reloc && s->reloc[i].virt_off < b) {
         if (s->reloc[i].source != 0) return 1;
         i++;
+    }
+    return 0;
+}
+
+static int romfs_patch_touches(const romfs_src_t *s, uint64_t virt_off, uint64_t size) {
+    if (!s || !s->is_patch || !s->reloc || s->num_reloc == 0 || size == 0) return 1;
+    if (!s->is_bktr) return romfs_raw_patch_touches(s, virt_off, size);
+    if (s->num_entries == 0) return 1;
+    uint64_t end_limit = s->entries[s->num_entries].virt_off;
+    uint64_t done = 0;
+    while (done < size) {
+        uint64_t cur = virt_off + done;
+        if (cur >= end_limit) return 1;
+        uint32_t idx = bktr_find_entry(s, cur);
+        const bktr_entry_t *e = &s->entries[idx];
+        uint64_t next_virt = s->entries[idx + 1].virt_off;
+        if (cur < e->virt_off || cur >= next_virt) return 1;
+        uint64_t in_block = cur - e->virt_off;
+        uint64_t take = next_virt - cur;
+        if (take > size - done) take = size - done;
+        if (e->comp_type == 0) {
+            if (romfs_raw_patch_touches(s, e->phys_off + in_block, take)) return 1;
+        } else if (e->comp_type == 3) {
+            if (romfs_raw_patch_touches(s, e->phys_off, e->phys_size)) return 1;
+        }
+        done += take;
     }
     return 0;
 }
@@ -1035,7 +1123,6 @@ static int romfs_src_init_patch(
         return -1;
     }
 
-    // Read SubSection table first (needed to decrypt Relocation table? No, BKTR metadata itself uses gen=0 / base ctr_hi)
     uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
     if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR subsection header."); return -1; }
     if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
@@ -1082,7 +1169,6 @@ static int romfs_src_init_patch(
     s->num_sub = nsub;
     free(sub_buf);
 
-    // Read Relocation table
     if (nca_read_raw_ctr(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
                          sec_rel_off + reloc_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
         free(hdr_node); romfs_src_free(s);
@@ -1134,73 +1220,16 @@ static int romfs_src_init_patch(
         set_err(err, err_cap, "Empty BKTR tables in update NCA.");
         return -1;
     }
+    if (romfs_src_init_comp_bktr(s, fs_hdr, err, err_cap) != 0) {
+        romfs_src_free(s);
+        return -1;
+    }
     return 0;
 }
 
 static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t len, char *err, size_t err_cap) {
-    if (s->is_patch) {
-        size_t done = 0;
-        while (done < len) {
-            uint64_t sec_cur = s->l5_off + virt_off + done;
-            uint32_t ridx = bktr_find_reloc(s, sec_cur);
-            const bktr_reloc_entry_t *re = &s->reloc[ridx];
-            uint64_t next_virt = s->reloc[ridx + 1].virt_off;
-            if (sec_cur < re->virt_off || sec_cur >= next_virt) {
-                set_err(err, err_cap, "BKTR relocation out of range at %" PRIu64 ".", sec_cur);
-                return -1;
-            }
-            size_t take = (size_t)(next_virt - sec_cur);
-            if (take > len - done) take = len - done;
-            uint64_t phys = re->phys_off + (sec_cur - re->virt_off);
-            if (re->source == 0) {
-                if (!s->base_src) {
-                    set_err(err, err_cap, "Missing base RomFS for BKTR update.");
-                    return -1;
-                }
-                if (phys >= s->base_src->l5_off) {
-                    if (romfs_read(s->base_src, phys - s->base_src->l5_off, dst + done, take, err, err_cap) != 0) {
-                        return -1;
-                    }
-                } else {
-                    if (nca_read_raw_ctr(s->base_src->nsp_fd, s->base_src->nca_file_off, s->base_src->encrypted,
-                                         &s->base_src->aes_ctr, s->base_src->ctr_hi,
-                                         s->base_src->sec_rel_off + phys, dst + done, take, err, err_cap) != 0) {
-                        return -1;
-                    }
-                }
-            } else {
-                size_t p_done = 0;
-                while (p_done < take) {
-                    uint64_t pcur = phys + p_done;
-                    uint32_t sidx = bktr_find_sub(s, pcur);
-                    const bktr_sub_entry_t *se = &s->sub[sidx];
-                    uint64_t snext = s->sub[sidx + 1].offset;
-                    if (pcur < se->offset || pcur >= snext) {
-                        set_err(err, err_cap, "BKTR subsection out of range at %" PRIu64 ".", pcur);
-                        return -1;
-                    }
-                    size_t stake = (size_t)(snext - pcur);
-                    if (stake > take - p_done) stake = take - p_done;
-                    uint8_t ctr_ex[8];
-                    memcpy(ctr_ex, s->ctr_hi, 8);
-                    ctr_ex[0] = (uint8_t)((se->generation >> 24) & 0xff);
-                    ctr_ex[1] = (uint8_t)((se->generation >> 16) & 0xff);
-                    ctr_ex[2] = (uint8_t)((se->generation >> 8) & 0xff);
-                    ctr_ex[3] = (uint8_t)(se->generation & 0xff);
-                    if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, 1, &s->aes_ctr, ctr_ex,
-                                         s->sec_rel_off + pcur, dst + done + p_done, stake, err, err_cap) != 0) {
-                        return -1;
-                    }
-                    p_done += stake;
-                }
-            }
-            done += take;
-        }
-        return 0;
-    }
     if (!s->is_bktr) {
-        return nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                s->data_base + virt_off, dst, len, err, err_cap);
+        return romfs_read_raw(s, virt_off, dst, len, err, err_cap);
     }
     uint64_t end_limit = s->entries[s->num_entries].virt_off;
     if (virt_off + len > end_limit) {
@@ -1224,8 +1253,7 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
         if (take > len - done) take = len - done;
 
         if (e->comp_type == 0) {
-            if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                 s->data_base + e->phys_off + in_block, dst + done, take, err, err_cap) != 0) {
+            if (romfs_read_raw(s, e->phys_off + in_block, dst + done, take, err, err_cap) != 0) {
                 return -1;
             }
         } else if (e->comp_type == 1) {
@@ -1245,8 +1273,7 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
                 }
                 uint8_t *cbuf = malloc(e->phys_size ? e->phys_size : 1);
                 if (!cbuf) { set_err(err, err_cap, "Out of memory for compressed LZ4 block."); return -1; }
-                int rc = nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                          s->data_base + e->phys_off, cbuf, e->phys_size, err, err_cap);
+                int rc = romfs_read_raw(s, e->phys_off, cbuf, e->phys_size, err, err_cap);
                 if (rc != 0) { free(cbuf); return -1; }
                 rc = lz4_block_decompress(cbuf, e->phys_size, s->cache_buf, (size_t)block_virt_len);
                 free(cbuf);
@@ -1985,6 +2012,29 @@ int dm_nsp_extract_ex(
     if (extract_program_romfs(nsp_fd, &progs[1], 1, pdir, "Sonic Generations: RomFS", flags, cbs, err_buf, err_cap) != 0) {
         return -1;
     }
+
+    // Super-XCI / merged containers may bundle BKTR update NCAs and/or DLC NCAs alongside the base game.
+    // Apply any embedded BKTR RomFS delta and DLCs automatically while keeping base v0 main.patched.bin intact.
+    {
+        char sub_err[512];
+        sub_err[0] = '\0';
+        int urc = dm_nsp_extract_update(nsp_fd, nsp_fd, keys_buf, keys_len, sxmp_buf, sxmp_len, out_dir,
+                                        cbs ? cbs->progress_cb : NULL, cbs ? cbs->progress_ctx : NULL,
+                                        sub_err, sizeof(sub_err));
+        if (urc < 0 && !strstr(sub_err, "No Sonic X Shadow Generations update (BKTR) NCA found")) {
+            set_err(err_buf, err_cap, "%s", sub_err[0] ? sub_err : "Failed to apply embedded update.");
+            return -1;
+        }
+        sub_err[0] = '\0';
+        int drc = dm_nsp_extract_dlc(nsp_fd, keys_buf, keys_len, out_dir,
+                                     cbs ? cbs->progress_cb : NULL, cbs ? cbs->progress_ctx : NULL,
+                                     sub_err, sizeof(sub_err));
+        if (drc < 0 && !strstr(sub_err, "No Sonic X Shadow Generations DLC found") &&
+            !strstr(sub_err, "only DLC .nsp files can be installed here")) {
+            set_err(err_buf, err_cap, "%s", sub_err[0] ? sub_err : "Failed to extract embedded DLC.");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -2097,7 +2147,7 @@ int dm_nsp_extract_dlc(
             continue;
         }
         if (hdr[0x205] != 5) continue; // ContentType PublicData (DLC)
-        if ((tid & ~0x1fffull) != (TITLE_SHADOW | 0x1000ull)) continue;
+        if ((tid & ~0xfffull) != (TITLE_SHADOW | 0x1000ull)) continue;
         uint32_t aoc_idx = (uint32_t)(tid & 0xfffull);
         if (aoc_idx == 0 || aoc_idx > 2000) continue;
 
@@ -2276,6 +2326,8 @@ int dm_nsp_extract_update(
     int update_fd,
     const uint8_t *keys_buf,
     size_t keys_len,
+    const uint8_t *sxmp_buf,
+    size_t sxmp_len,
     const char *out_dir,
     dm_extract_progress_fn cb,
     void *cb_ctx,
@@ -2289,20 +2341,33 @@ int dm_nsp_extract_update(
     keyset_t ks;
     if (parse_prod_keys(keys_buf, keys_len, &ks, err_buf, err_cap) != 0) return -1;
 
+    sxmp_table_t sxmp;
+    memset(&sxmp, 0, sizeof(sxmp));
+    int has_sxmp = 0;
+    if (sxmp_buf && sxmp_len > 0) {
+        char sx_err[256] = "";
+        if (sxmp_load(sxmp_buf, sxmp_len, &sxmp, sx_err, sizeof(sx_err)) == 0) {
+            has_sxmp = 1;
+        }
+    }
+
     nca_prog_t patches[2];
     memset(patches, 0, sizeof(patches));
     tik_entry_t *up_tiks = NULL;
     size_t up_ntiks = 0;
     int saw_up_nca = 0;
     if (scan_container_for_progs(update_fd, &ks, 1, patches, &up_tiks, &up_ntiks, &saw_up_nca, err_buf, err_cap) != 0) {
+        if (has_sxmp) sxmp_free(&sxmp);
         return -1;
     }
     if (!saw_up_nca) {
+        if (has_sxmp) sxmp_free(&sxmp);
         free(up_tiks);
         set_err(err_buf, err_cap, "Failed to decrypt NCA headers in update file. Check prod.keys.");
         return -1;
     }
     if (!patches[0].found && !patches[1].found) {
+        if (has_sxmp) sxmp_free(&sxmp);
         free(up_tiks);
         set_err(err_buf, err_cap, "No Sonic X Shadow Generations update (BKTR) NCA found in this file.");
         return -1;
@@ -2315,12 +2380,14 @@ int dm_nsp_extract_update(
     int base_src_fd = (base_fd >= 0) ? base_fd : update_fd;
     int saw_base_nca = 0;
     if (scan_container_for_progs(base_src_fd, &ks, 0, bases, &base_tiks, &base_ntiks, &saw_base_nca, err_buf, err_cap) != 0) {
+        if (has_sxmp) sxmp_free(&sxmp);
         free(up_tiks);
         return -1;
     }
 
     for (int p = 0; p < 2; p++) {
         if (patches[p].found && !bases[p].found) {
+            if (has_sxmp) sxmp_free(&sxmp);
             free(up_tiks);
             free(base_tiks);
             if (base_fd < 0) {
@@ -2342,9 +2409,18 @@ int dm_nsp_extract_update(
         if (!patches[p].found) continue;
         if (decrypt_nca_ctr_key(bases[p].hdr, &ks, base_tiks, base_ntiks, &bases[p].ctr_ctx, err_buf, err_cap) != 0 ||
             decrypt_nca_ctr_key(patches[p].hdr, &ks, up_tiks, up_ntiks, &patches[p].ctr_ctx, err_buf, err_cap) != 0) {
+            if (has_sxmp) sxmp_free(&sxmp);
             free(up_tiks);
             free(base_tiks);
             return -1;
+        }
+
+        if (has_sxmp && patches[p].hdr[0x402] == 1) {
+            char mods_dir[1024];
+            char ex_err[256] = "";
+            if (p == 0) snprintf(mods_dir, sizeof(mods_dir), "%s/mods", out_dir);
+            else snprintf(mods_dir, sizeof(mods_dir), "%s/program1/mods", out_dir);
+            (void)extract_program_exefs(update_fd, &patches[p], &sxmp, mods_dir, ex_err, sizeof(ex_err));
         }
 
         const uint8_t *bfs1 = bases[p].hdr + 0x600;
@@ -2392,6 +2468,7 @@ int dm_nsp_extract_update(
         total_updated += nfiles;
     }
 
+    if (has_sxmp) sxmp_free(&sxmp);
     free(up_tiks);
     free(base_tiks);
     return (int)total_updated;

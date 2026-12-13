@@ -137,6 +137,42 @@ static int copy_asset_to_file(
     return rc;
 }
 
+static int sync_asset_if_changed(
+    AAssetManager *mgr,
+    const char *asset_path,
+    const char *dst_path,
+    const char *stage_label,
+    jni_prog_ctx_t *pctx,
+    char *err,
+    size_t err_cap) {
+    AAsset *a = AAssetManager_open(mgr, asset_path, AASSET_MODE_UNKNOWN);
+    if (!a) {
+        snprintf(err, err_cap, "Missing APK asset assets/%s.", asset_path);
+        return -1;
+    }
+    off64_t alen = AAsset_getLength64(a);
+    AAsset_close(a);
+
+    struct stat st;
+    if (stat(dst_path, &st) == 0 && (off64_t)st.st_size == alen) {
+        return 0;
+    }
+
+    char tmp_path[1088];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    int rc = copy_asset_to_file(mgr, asset_path, tmp_path, stage_label, pctx, err, err_cap);
+    if (rc != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, dst_path) != 0) {
+        snprintf(err, err_cap, "Failed to replace %s: %s", dst_path, strerror(errno));
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
 static int write_default_configs(const char *out_dir, char *err, size_t err_cap) {
     char p[1024];
     snprintf(p, sizeof(p), "%s/env.txt", out_dir);
@@ -321,6 +357,7 @@ Java_org_nx2a_NspExtractor_nativeExtractUpdate(
     jint base_fd,
     jint update_fd,
     jbyteArray keys_arr,
+    jobject asset_mgr,
     jstring out_dir_j,
     jobject cb_obj) {
     (void)cls;
@@ -345,16 +382,41 @@ Java_org_nx2a_NspExtractor_nativeExtractUpdate(
         }
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
+    uint8_t *sxmp_buf = NULL;
+    size_t sxmp_len = 0;
+    AAssetManager *mgr = asset_mgr ? AAssetManager_fromJava(env, asset_mgr) : NULL;
+    if (mgr) {
+        char sx_err[256] = "";
+        if (read_asset_all(mgr, "patches/sxsg_mods.bin", &sxmp_buf, &sxmp_len, sx_err, sizeof(sx_err)) != 0) {
+            sxmp_buf = NULL;
+            sxmp_len = 0;
+        }
+    }
     int rc = dm_nsp_extract_update(
         (int)base_fd,
         (int)update_fd,
         (const uint8_t *)keys_bytes,
         (size_t)keys_len,
+        sxmp_buf,
+        sxmp_len,
         out_dir,
         jni_progress_cb,
         &pctx,
         err,
         sizeof(err));
+    free(sxmp_buf);
+    if (rc >= 0 && mgr) {
+        char dst[1024];
+        snprintf(dst, sizeof(dst), "%s/shaders.dmsv", out_dir);
+        if (sync_asset_if_changed(mgr, "shaders/shadow.dmsv", dst, "Shadow Generations: shaders", &pctx, err, sizeof(err)) != 0) {
+            rc = -1;
+        } else {
+            snprintf(dst, sizeof(dst), "%s/program1/shaders.dmsv", out_dir);
+            if (sync_asset_if_changed(mgr, "shaders/sonic.dmsv", dst, "Sonic Generations: shaders", &pctx, err, sizeof(err)) != 0) {
+                rc = -1;
+            }
+        }
+    }
     (*env)->ReleaseByteArrayElements(env, keys_arr, keys_bytes, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
     if (rc >= 0) {
@@ -366,4 +428,39 @@ Java_org_nx2a_NspExtractor_nativeExtractUpdate(
         return (*env)->NewStringUTF(env, "NEED_BASE");
     }
     return (*env)->NewStringUTF(env, err[0] ? err : "Update installation failed.");
+}
+
+__attribute__((visibility("default"))) JNIEXPORT jstring JNICALL
+Java_org_nx2a_NspExtractor_nativeSyncShaders(
+    JNIEnv *env,
+    jclass cls,
+    jobject asset_mgr,
+    jstring out_dir_j) {
+    (void)cls;
+    char err[512] = "";
+    if (!asset_mgr || !out_dir_j) {
+        return (*env)->NewStringUTF(env, "Invalid shader sync arguments.");
+    }
+    AAssetManager *mgr = AAssetManager_fromJava(env, asset_mgr);
+    const char *out_dir = (*env)->GetStringUTFChars(env, out_dir_j, NULL);
+    if (!mgr || !out_dir) {
+        if (out_dir) (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+        return (*env)->NewStringUTF(env, "Failed to access assets or destination directory.");
+    }
+    char dst[1024];
+    int rc = 0;
+    snprintf(dst, sizeof(dst), "%s/shaders.dmsv", out_dir);
+    if (sync_asset_if_changed(mgr, "shaders/shadow.dmsv", dst, "Shadow Generations: shaders", NULL, err, sizeof(err)) != 0) {
+        rc = -1;
+    } else {
+        snprintf(dst, sizeof(dst), "%s/program1/shaders.dmsv", out_dir);
+        if (sync_asset_if_changed(mgr, "shaders/sonic.dmsv", dst, "Sonic Generations: shaders", NULL, err, sizeof(err)) != 0) {
+            rc = -1;
+        }
+    }
+    (*env)->ReleaseStringUTFChars(env, out_dir_j, out_dir);
+    if (rc == 0) {
+        return (*env)->NewStringUTF(env, "OK");
+    }
+    return (*env)->NewStringUTF(env, err[0] ? err : "Shader sync failed.");
 }

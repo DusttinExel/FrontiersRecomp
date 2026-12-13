@@ -431,6 +431,10 @@ static void vk_cross(int k, uint64_t a, uint64_t n, const vkpool_t *p) {
 // a constant buffer binding's descriptor (stage_set, set_memo_get): its pool's buffer from the alignment boundary below it, or the shadow of the deferred updates over it
 static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescriptorBufferInfo *bi, int *scratch_out) {
     if (scratch_out) *scratch_out = 0;
+    int bidx = (s && s->b) ? (int)(b - s->b) : -1;
+    int as_ssbo = (bidx >= 0 && bidx < 64 && ((s->ubo_as_ssbo >> bidx) & 1ull));
+    VkDeviceSize al = V.props.limits.minUniformBufferOffsetAlignment;
+    if (as_ssbo && V.props.limits.minStorageBufferOffsetAlignment > al) al = V.props.limits.minStorageBufferOffsetAlignment;
     const p_bind_buf *u = b->reg >= 0 && b->reg < 16 ? &S.ubo[st][b->reg] : NULL;
     uint64_t n = u && u->size ? (u->size > 65536 ? 65536 : u->size) : 65536; VkBuffer buf; VkDeviceSize off;
     static struct { uint32_t gen; vkpool_t *p; } cbuf_pc[4]; static unsigned cbuf_pi;
@@ -453,7 +457,7 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
         if (p->hi < p->end && u->addr + n <= p->end) {   // into the pool's next chunk (vk_cross): the whole range from CPU memory, one copy per submission
             static struct { uint64_t a, n, ep, gen; VkBuffer b; VkDeviceSize o; } cc[16]; unsigned k = (unsigned)(u->addr >> 8) % 16;
             if (cc[k].a != u->addr || cc[k].n != n || cc[k].ep != g_set_epoch || cc[k].gen != g_ubd_gen) {
-                uint8_t *d = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, &buf, &off); vk_ubd_read(u->addr, n, d); vk_cross(0, u->addr, n, p);
+                uint8_t *d = vk_scratch(n, al, &buf, &off); vk_ubd_read(u->addr, n, d); vk_cross(0, u->addr, n, p);
                 cc[k].a = u->addr; cc[k].n = n; cc[k].ep = g_set_epoch; cc[k].gen = g_ubd_gen; cc[k].b = buf; cc[k].o = off;
             } else { buf = cc[k].b; off = cc[k].o; }
             if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);
@@ -464,7 +468,7 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
     }
     if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);
     if (__builtin_expect(g_vk_nubd != 0, 0) && vk_ubd_shadow(u->addr, n, &buf, &off)) { if (scratch_out) *scratch_out = 1; *bi = (VkDescriptorBufferInfo){buf, off, n}; return; }   // deferred updates in it: their shadow
-    VkDeviceSize al = V.props.limits.minUniformBufferOffsetAlignment; if (off % al) VKRED_ONCE(40, "uniform buffer at an offset not aligned to %llu", (unsigned long long)al);
+    if (off % al) VKRED_ONCE(40, "uniform buffer at an offset not aligned to %llu", (unsigned long long)al);
     *bi = (VkDescriptorBufferInfo){buf, p->boff + off - off % al, n + off % al};   // (off is from the pool's start, its buffer starts boff before it)
 }
 // The set a stage's last draw got, and what it was built from. Between two draws most stages change no texture, sampler, image or storage buffer, only
@@ -875,7 +879,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             else continue;
         }
         }
-        wr->pBufferInfo = &bi[nw]; wr->descriptorType = b->desc == RD_SSBO ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        wr->pBufferInfo = &bi[nw]; wr->descriptorType = (b->desc == RD_SSBO || (i < 64 && ((s->ubo_as_ssbo >> i) & 1ull))) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         if (s->dyn[i]) {   // the offset goes to the bind, so the set's content (and its reuse) does not depend on it
             if (bi[nw].offset > UINT32_MAX) VKRED_ONCE(42, "dynamic %s buffer offset past 4 GB", s->dyn[i] == 2 ? "storage" : "uniform");
             int j = nd++; while (j > 0 && dp[j - 1].b > b->binding) { dp[j] = dp[j - 1]; j--; }

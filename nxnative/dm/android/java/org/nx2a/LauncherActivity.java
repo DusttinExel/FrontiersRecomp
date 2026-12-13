@@ -66,6 +66,7 @@ public final class LauncherActivity extends Activity {
 
         File root = dataRoot();
         if (isDataReady(root)) {
+            NspExtractor.nativeSyncShaders(getAssets(), root.getAbsolutePath());
             launchGame();
             return;
         }
@@ -502,6 +503,7 @@ public final class LauncherActivity extends Activity {
                                 pfd.getFd(),
                                 upfd.getFd(),
                                 keysBytes,
+                                getAssets(),
                                 root.getAbsolutePath(),
                                 prog);
                         if (upRes == null || !upRes.startsWith("OK:")) {

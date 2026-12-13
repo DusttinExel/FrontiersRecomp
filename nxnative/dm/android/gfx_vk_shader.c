@@ -946,7 +946,9 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
             s->readback_safe = 0;
         int dyn = 0;
         VkDescriptorType dtype = desc_type(b->desc);
-        if (b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && ndyn_ub < dynmax_ub) {
+        if (i < 64 && ((s->ubo_as_ssbo >> i) & 1ull)) {
+            dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        } else if (b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && ndyn_ub < dynmax_ub) {
             dyn = 1; ndyn_ub++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         } else if (b->desc == RD_SSBO && b->kind == RK_SBUF && b->count == 1 && ndyn_sb < dynmax_sb) {
             dyn = 2; ndyn_sb++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
@@ -1289,6 +1291,243 @@ out:
     return w;
 }
 
+// Arm Mali Bifrost GPUs (e.g. Mali-G52 MC2, Issue #21) miscompile dynamic array indexing into Uniform
+// buffers (bone matrix palettes), stretching skinned 3D character models. Promote dynamically-indexed
+// RK_CBUF Uniform variables to NonWritable StorageBuffer (StorageClass 12) so reads use LD_BUFFER.
+static int mali_ubo_ssbo_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_MALI_UBO_SSBO");
+        on = (e && *e) ? (atoi(e) != 0) : vk_quirk(VQ_MALI_UBO_DYN_COMP);
+    }
+    return on;
+}
+
+static uint32_t *spv_mali_ubo_to_ssbo(vkshader_t *s, uint32_t *w, uint32_t *nw_io, uint64_t key, int init_meta) {
+    if (!mali_ubo_ssbo_on() || !s || !s->b || !s->nbind) return w;
+    if (!w || !nw_io || *nw_io < 20 || w[0] != 0x07230203u || w[1] < 0x00010300u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t nw = *nw_io, bound = w[3], fn = 0;
+    uint32_t dec_end = 5, first_var = 0;
+    uint32_t *var_binding = malloc(bound * sizeof *var_binding);
+    uint8_t *has_nonwritable = calloc(bound, 1);
+    uint8_t *is_const = calloc(bound, 1);
+    uint32_t *ptr_storage = calloc(bound, sizeof *ptr_storage);
+    uint32_t *ptr_pointee = calloc(bound, sizeof *ptr_pointee);
+    uint32_t *var_pty = calloc(bound, sizeof *var_pty);
+    int16_t *var_bind_idx = malloc(bound * sizeof *var_bind_idx);
+    uint32_t *ptr_root = calloc(bound, sizeof *ptr_root);
+    uint32_t *ac_pty = calloc(bound, sizeof *ac_pty);
+    uint8_t *want_promote = calloc(bound, 1);
+    uint8_t *bad_var = calloc(bound, 1);
+    uint8_t *promote_var = calloc(bound, 1);
+    uint32_t *var_sb_pty = calloc(bound, sizeof *var_sb_pty);
+    uint32_t *ac_sb_pty = calloc(bound, sizeof *ac_sb_pty);
+    if (!var_binding || !has_nonwritable || !is_const || !ptr_storage || !ptr_pointee || !var_pty ||
+        !var_bind_idx || !ptr_root || !ac_pty || !want_promote || !bad_var || !promote_var ||
+        !var_sb_pty || !ac_sb_pty) {
+        goto out;
+    }
+    for (uint32_t i = 0; i < bound; i++) { var_binding[i] = UINT32_MAX; var_bind_idx[i] = -1; }
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) { fn = 0; break; }
+        if (op == 54) { fn = i; break; }
+        if (dec_end == 5 && ((op >= 19 && op <= 52) || op == 59)) dec_end = i;
+        if (!first_var && op == 59) first_var = i;
+        if (op == 71 && n >= 4 && w[i + 1] < bound && w[i + 2] == 33u) {
+            var_binding[w[i + 1]] = w[i + 3];
+        } else if (op == 71 && n >= 3 && w[i + 1] < bound && w[i + 2] == 24u) {
+            has_nonwritable[w[i + 1]] = 1;
+        } else if (op >= 41 && op <= 52 && n >= 3 && w[i + 2] < bound) {
+            is_const[w[i + 2]] = 1;
+        } else if (op == 32 && n == 4 && w[i + 1] < bound) {
+            ptr_storage[w[i + 1]] = w[i + 2];
+            ptr_pointee[w[i + 1]] = w[i + 3];
+        } else if (op == 59 && n >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] == 2u) {
+            uint32_t vid = w[i + 2];
+            var_pty[vid] = w[i + 1];
+            uint32_t bnum = var_binding[vid];
+            if (bnum != UINT32_MAX && ptr_storage[w[i + 1]] == 2u && ptr_pointee[w[i + 1]]) {
+                for (int bi = 0; bi < s->nbind && bi < 64; bi++) {
+                    if (s->b[bi].binding == bnum && s->b[bi].desc == RD_UBO && s->b[bi].kind == RK_CBUF && s->b[bi].count == 1) {
+                        if (init_meta || ((s->ubo_as_ssbo >> bi) & 1ull)) {
+                            var_bind_idx[vid] = (int16_t)bi;
+                            ptr_root[vid] = vid;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        i += n;
+    }
+    if (!fn) goto out;
+    if (!first_var) first_var = fn;
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) goto out;
+        if ((op == 65 || op == 66) && n >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] < bound) {
+            uint32_t root = ptr_root[w[i + 3]];
+            if (root) {
+                ptr_root[w[i + 2]] = root;
+                ac_pty[w[i + 2]] = w[i + 1];
+                for (uint32_t k = 4; k < n; k++) {
+                    if (w[i + k] >= bound || !is_const[w[i + k]]) { want_promote[root] = 1; break; }
+                }
+            }
+        }
+        i += n;
+    }
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 61 && n >= 4) {
+            for (uint32_t k = 4; k < n; k++) if (w[i + k] < bound && ptr_root[w[i + k]]) bad_var[ptr_root[w[i + k]]] = 1;
+        } else if ((op == 65 || op == 66) && n >= 4) {
+            for (uint32_t k = 4; k < n; k++) if (w[i + k] < bound && ptr_root[w[i + k]]) bad_var[ptr_root[w[i + k]]] = 1;
+        } else {
+            uint32_t start = (n >= 3 && op != 59 && op != 62 && op != 55 && op != 56 &&
+                              !(op >= 71 && op <= 75) && !(op >= 245 && op <= 254)) ? 3u : 1u;
+            for (uint32_t k = start; k < n; k++) if (w[i + k] < bound && ptr_root[w[i + k]]) bad_var[ptr_root[w[i + k]]] = 1;
+        }
+        i += n;
+    }
+    uint32_t ssbo_count = 0;
+    for (int bi = 0; bi < s->nbind; bi++) if (s->b[bi].desc == RD_SSBO) ssbo_count++;
+    uint32_t ssbo_max = V.props.limits.maxPerStageDescriptorStorageBuffers ? V.props.limits.maxPerStageDescriptorStorageBuffers : 16u;
+    uint32_t promoted = 0;
+    for (uint32_t i = 5; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 59 && n >= 4 && w[i + 2] < bound && w[i + 3] == 2u) {
+            uint32_t vid = w[i + 2];
+            if (var_bind_idx[vid] >= 0 && want_promote[vid] && !bad_var[vid]) {
+                if (!init_meta || ssbo_count < ssbo_max) {
+                    promote_var[vid] = 1;
+                    ssbo_count++;
+                    promoted++;
+                }
+            }
+        }
+        i += n;
+    }
+    if (!promoted) goto out;
+    struct { uint32_t pointee, sb_pty, emit; } sb_map[32];
+    int nsb_map = 0;
+    uint32_t new_bound = bound, emit_ptrs = 0, emit_nw = 0;
+    for (uint32_t i = 5; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 59 && n >= 4 && w[i + 2] < bound && promote_var[w[i + 2]]) {
+            uint32_t vid = w[i + 2], pt = ptr_pointee[var_pty[vid]];
+            uint32_t sb_pty = 0;
+            for (int m = 0; m < nsb_map; m++) if (sb_map[m].pointee == pt) { sb_pty = sb_map[m].sb_pty; break; }
+            if (!sb_pty) {
+                for (uint32_t j = 5; j < fn;) {
+                    uint32_t jn = w[j] >> 16, jop = w[j] & 0xffff;
+                    if (jop == 32 && jn == 4 && w[j + 2] == 12u && w[j + 3] == pt) { sb_pty = w[j + 1]; break; }
+                    j += jn;
+                }
+                if (nsb_map >= 32) goto out;
+                uint32_t em = sb_pty ? 0u : 1u;
+                if (!sb_pty) { sb_pty = new_bound++; emit_ptrs++; }
+                sb_map[nsb_map].pointee = pt; sb_map[nsb_map].sb_pty = sb_pty; sb_map[nsb_map].emit = em;
+                nsb_map++;
+            }
+            var_sb_pty[vid] = sb_pty;
+            if (!has_nonwritable[vid]) emit_nw++;
+        }
+        i += n;
+    }
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if ((op == 65 || op == 66) && n >= 4 && w[i + 2] < bound) {
+            uint32_t rid = w[i + 2], root = ptr_root[rid];
+            if (root && promote_var[root]) {
+                uint32_t pt = ptr_pointee[ac_pty[rid]];
+                if (!pt || ptr_storage[ac_pty[rid]] != 2u) goto out;
+                uint32_t sb_pty = 0;
+                for (int m = 0; m < nsb_map; m++) if (sb_map[m].pointee == pt) { sb_pty = sb_map[m].sb_pty; break; }
+                if (!sb_pty) {
+                    for (uint32_t j = 5; j < fn;) {
+                        uint32_t jn = w[j] >> 16, jop = w[j] & 0xffff;
+                        if (jop == 32 && jn == 4 && w[j + 2] == 12u && w[j + 3] == pt) { sb_pty = w[j + 1]; break; }
+                        j += jn;
+                    }
+                    if (nsb_map >= 32) goto out;
+                    uint32_t em = sb_pty ? 0u : 1u;
+                    if (!sb_pty) { sb_pty = new_bound++; emit_ptrs++; }
+                    sb_map[nsb_map].pointee = pt; sb_map[nsb_map].sb_pty = sb_pty; sb_map[nsb_map].emit = em;
+                    nsb_map++;
+                }
+                ac_sb_pty[rid] = sb_pty;
+            }
+        }
+        i += n;
+    }
+    uint64_t max_nw = (uint64_t)nw + 3ull * emit_nw + 4ull * emit_ptrs;
+    if (max_nw > (1u << 24)) goto out;
+    uint32_t *out = malloc((size_t)max_nw * sizeof *out);
+    if (!out) goto out;
+    memcpy(out, w, (size_t)dec_end * sizeof *out);
+    uint32_t o = dec_end;
+    for (uint32_t i = 5; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 59 && n >= 4 && w[i + 2] < bound && promote_var[w[i + 2]] && !has_nonwritable[w[i + 2]]) {
+            out[o++] = (3u << 16) | 71u; out[o++] = w[i + 2]; out[o++] = 24u;
+        }
+        i += n;
+    }
+    if (first_var > dec_end) {
+        memcpy(out + o, w + dec_end, (size_t)(first_var - dec_end) * sizeof *out);
+        o += first_var - dec_end;
+    }
+    for (uint32_t i = first_var; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 59 && n >= 4 && w[i + 2] < bound && promote_var[w[i + 2]]) {
+            uint32_t sb_pty = var_sb_pty[w[i + 2]];
+            for (int m = 0; m < nsb_map; m++) {
+                if (sb_map[m].sb_pty == sb_pty && sb_map[m].emit) {
+                    out[o++] = (4u << 16) | 32u; out[o++] = sb_map[m].sb_pty; out[o++] = 12u; out[o++] = sb_map[m].pointee;
+                    sb_map[m].emit = 0;
+                    break;
+                }
+            }
+        }
+        memcpy(out + o, w + i, (size_t)n * sizeof *out);
+        if (op == 59 && n >= 4 && w[i + 2] < bound && promote_var[w[i + 2]]) {
+            out[o + 1] = var_sb_pty[w[i + 2]];
+            out[o + 3] = 12u;
+        }
+        o += n;
+        i += n;
+    }
+    for (int m = 0; m < nsb_map; m++) if (sb_map[m].emit) {
+        out[o++] = (4u << 16) | 32u; out[o++] = sb_map[m].sb_pty; out[o++] = 12u; out[o++] = sb_map[m].pointee;
+    }
+    for (uint32_t i = fn; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        memcpy(out + o, w + i, (size_t)n * sizeof *out);
+        if ((op == 65 || op == 66) && n >= 4 && w[i + 2] < bound) {
+            uint32_t rid = w[i + 2], root = ptr_root[rid];
+            if (root && promote_var[root]) out[o + 1] = ac_sb_pty[rid];
+        }
+        o += n;
+        i += n;
+    }
+    out[3] = new_bound;
+    *nw_io = o;
+    free(w);
+    w = out;
+    if (init_meta) {
+        for (uint32_t v = 0; v < bound; v++) if (promote_var[v] && var_bind_idx[v] >= 0) s->ubo_as_ssbo |= 1ull << var_bind_idx[v];
+        static int logged;
+        if (logged++ < 8) VKLOG("Mali quirk: shader %016llx promoted %u dynamic-index UBO(s) to StorageBuffer (mask %#llx)", (unsigned long long)key, promoted, (unsigned long long)s->ubo_as_ssbo);
+    }
+out:
+    free(var_binding); free(has_nonwritable); free(is_const); free(ptr_storage); free(ptr_pointee);
+    free(var_pty); free(var_bind_idx); free(ptr_root); free(ac_pty); free(want_promote);
+    free(bad_var); free(promote_var); free(var_sb_pty); free(ac_sb_pty);
+    return w;
+}
+
 static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, int stage, uint64_t key, int init_meta) {
     uint32_t nw = *nw_io;
     int clip_builtin = 0, clip_cap = 0;
@@ -1375,6 +1614,7 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
               if (*x == 37) *x = 79; else if (*x == 40) *x = 80; else if (*x == 43) *x = 81; }
           i += n; } }
     w = spv_mali_ubo_dyn_comp(w, &nw, key);
+    w = spv_mali_ubo_to_ssbo(s, w, &nw, key, init_meta);
     spv_shadow_gbuf_unorm8(w, nw, stage, key);
     if (stage == 5) spv_shadow_fast_ssss(w, nw, key);
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);

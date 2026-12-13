@@ -705,27 +705,26 @@ void dm_game_fps_patch(int fps) {
         if (!strcmp(g_mod[i].name, "main")) main = &g_mod[i];
     }
     if (!main) return;
-    int shadow = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a") || !strcmp(main->build_id, "3aeba262cc1d26d3d54d77d0fd759359");
+    int shadow_v0 = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
+    int shadow_v110 = !strcmp(main->build_id, "c8cdbfd621a6b29b9ddfa452d2ca705e");
+    int shadow = shadow_v0 || shadow_v110 || !strcmp(main->build_id, "3aeba262cc1d26d3d54d77d0fd759359");
     int sonic = !strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f") || !strcmp(main->build_id, "d91c67509c6aed8d949e33c6b1aee307");
     if (!shadow && !sonic) {
         LOG("[fps] no verified Sonic X Shadow patch for main build %s; module left unchanged", main->build_id[0] ? main->build_id : "unknown"); return;
     }
     game_code_word words[128]; unsigned n = 0;
     if (shadow) {
-        int v0 = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
-        uint32_t off = v0 ? 0x12e3f1c : 0x1327b4c;
+        uint32_t off = shadow_v0 ? 0x12e3f1c : shadow_v110 ? 0x137407cu : 0x1327b4c;
         words[n++] = (game_code_word){main, off, fps == 30 ? 0x1e2e1002u : 0x1e281002u, {0x1e2e1002u, 0x1e281002u}};
-        if (v0) {
-            // Also update the fallback frame-step period constant at 0x12e3f24 (s1 = 1/60s -> 1/120s)
+        if (shadow_v0 || shadow_v110) {
+            // Also update the fallback frame-step period constant (s1 = 1/60s -> 1/120s)
             // used when the caller's target rate field is <= 0.
-            words[n++] = (game_code_word){main, 0x12e3f24, fps == 120 ? 0x72a78108u : 0x72a79108u, {0x72a79108u, 0x72a78108u}};
-            // Keep the engine's clock read and accumulator bookkeeping. Its
-            // busy-wait loop back-edge is at 0x12e40d0 (0x12e40cc is the preceding FCMP);
-            // skipping the whole block at 0x12e3fd4 also skipped the timestamp update at
-            // 0x12e40d4, so later frames accumulated elapsed time across multiple presents.
-            // Skip the sub-ms busy-spin tail at 30, 60, and 120 FPS (keeping 1 ms SleepThread pacing);
+            uint32_t fb_off = shadow_v0 ? 0x12e3f24u : 0x1374084u;
+            uint32_t spin_off = shadow_v0 ? 0x12e40d0u : 0x1374230u;
+            words[n++] = (game_code_word){main, fb_off, fps == 120 ? 0x72a78108u : 0x72a79108u, {0x72a79108u, 0x72a78108u}};
+            // Keep the engine's clock read and accumulator bookkeeping. Skip the sub-ms busy-spin tail at 30, 60, and 120 FPS;
             // Graphics 0 restores stock.
-            words[n++] = (game_code_word){main, 0x12e40d0, requested == 0 ? 0x54ffff24u : 0xd503201fu,
+            words[n++] = (game_code_word){main, spin_off, requested == 0 ? 0x54ffff24u : 0xd503201fu,
                                          {0x54ffff24u, 0xd503201fu}};
         }
     } else {
@@ -923,6 +922,8 @@ static const uint32_t shadow_render_offsets[] = {0x178b194, 0x178b198, 0x17e70d8
 static const uint32_t shadow_render_stock[]   = {0x2a0303f9, 0x2a0203fa, 0xb94002b5, 0xb9400294, 0x2a0203f3, 0x2a0103f4};
 static const uint32_t shadow_size_offsets[]   = {0x12df480, 0x12df488, 0x12df48c, 0x12df4a0};
 static const uint32_t shadow_size_stock[]     = {0xd280a009, 0xf2c05a09, 0x9a89c108, 0x9a88c28a};
+static const uint32_t shadow_render_offsets_v110[] = {0x1820f04, 0x1820f08, 0x187ce78, 0x187ce7c, 0x12dd99c, 0x12dd9a0};
+static const uint32_t shadow_size_offsets_v110[]   = {0x136f5b0, 0x136f5b8, 0x136f5bc, 0x136f5d0};
 static const uint32_t sonic_render_offsets[]  = {0x007e54a8, 0x007e54b4, 0x007e54cc, 0x007e54d4, 0x007e6920, 0x007e6928};
 static const uint32_t sonic_render_stock[]    = {0x5280f009, 0x5280a00a, 0x52808708, 0x52805a0a, 0xd280a008, 0xf2c05a08};
 
@@ -973,12 +974,14 @@ void dm_game_render_patch(int width, int height) {
     module_t *main = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
     if (!main) return;
-    int shadow = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
-    int sonic = !strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f");
+    int shadow_v0 = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
+    int shadow_v110 = !strcmp(main->build_id, "c8cdbfd621a6b29b9ddfa452d2ca705e");
+    int shadow = shadow_v0 || shadow_v110;
+    int sonic = !strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f") || !strcmp(main->build_id, "d91c67509c6aed8d949e33c6b1aee307");
     if (!shadow && !sonic) {
         LOG("[render] no verified Sonic X Shadow render patch for build %s; module left unchanged", main->build_id[0] ? main->build_id : "unknown"); return;
     }
-    const uint32_t *offs = sonic ? sonic_render_offsets : shadow_render_offsets;
+    const uint32_t *offs = sonic ? sonic_render_offsets : (shadow_v110 ? shadow_render_offsets_v110 : shadow_render_offsets);
     const uint32_t *stock = sonic ? sonic_render_stock : shadow_render_stock;
     unsigned n = 6;
     uint32_t want[6] = {0}; sxsg_render_instructions(sonic, width, height, want);
@@ -1000,8 +1003,9 @@ void dm_game_render_patch(int width, int height) {
         // These four checked instructions select Shadow's actual scene size;
         // changing only the view and viewport leaves the 3D targets at 720p.
         uint32_t size_want[4]; sxsg_shadow_size_instructions(width, height, size_want);
+        const uint32_t *sz_offs = shadow_v110 ? shadow_size_offsets_v110 : shadow_size_offsets;
         for (unsigned i = 0; i < 4; i++) {
-            game_code_word *w = &words[n++]; w->m = main; w->off = shadow_size_offsets[i]; w->want = size_want[i];
+            game_code_word *w = &words[n++]; w->m = main; w->off = sz_offs[i]; w->want = size_want[i];
             unsigned k = 0; w->was[k++] = shadow_size_stock[i];
             for (unsigned r = 0; r < sizeof sxsg_render_heights / sizeof sxsg_render_heights[0]; r++)
                 for (unsigned si = 0; si < sizeof sxsg_render_scales / sizeof sxsg_render_scales[0]; si++) {
@@ -1012,10 +1016,10 @@ void dm_game_render_patch(int width, int height) {
                     if (!duplicate && k < sizeof w->was / sizeof w->was[0]) w->was[k++] = states[i];
                 }
         }
-        // Expand Rsdx-Default Allocator nvn (main+0x6071f4) from 600 MiB to 1024 MiB
+        // Expand Rsdx-Default Allocator nvn (main+0x6071f4 v1.00 / 0x646854 v1.10) from 600 MiB to 1024 MiB
         // only for >720p renders on >6.5 GiB RAM devices; keep stock 600 MiB at <=720p to prevent 8 GB OOM kills.
         int expand_pool = (height > 720) && (loader_sys_ram_mb() > 6656ull);
-        words[n++] = (game_code_word){main, 0x6071f4, expand_pool ? 0x52a80008u : 0x52a4b008u, {0x52a4b008u, 0x52a80008u}};
+        words[n++] = (game_code_word){main, shadow_v110 ? 0x646854u : 0x6071f4u, expand_pool ? 0x52a80008u : 0x52a4b008u, {0x52a4b008u, 0x52a80008u}};
         if (!game_code_apply_words(words, n, height)) return;
         LOG("[render] applied verified Shadow internal scene and view dimensions %dx%d (nvn GPU pool %d MiB)", width, height, expand_pool ? 1024 : 600);
         return;
@@ -1029,8 +1033,12 @@ void dm_game_quality_patch(int preset) {
     module_t *main = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
     if (!main) return;
-    int shadow = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
-    int sonic = !strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f");
+    int shadow_v0 = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
+    int shadow_v110 = !strcmp(main->build_id, "c8cdbfd621a6b29b9ddfa452d2ca705e");
+    int shadow = shadow_v0 || shadow_v110;
+    int sonic_v0 = !strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f");
+    int sonic_v110 = !strcmp(main->build_id, "d91c67509c6aed8d949e33c6b1aee307");
+    int sonic = sonic_v0 || sonic_v110;
     if (!shadow && !sonic) {
         LOG("[quality] no verified graphics preset patch for build %s; module left unchanged",
             main->build_id[0] ? main->build_id : "unknown");
@@ -1122,6 +1130,20 @@ void dm_game_quality_patch(int preset) {
         // 9. Local point/spot light cuts (keep IBL, reflection probes, and directional specular intact so dark areas keep true blacks).
         words[n++] = (game_code_word){main, 0x174e22cu, preset == 0 ? 0x2a1f03e8u : 0x39404108u, {0x39404108u, 0x2a1f03e8u}}; // FxRenderOption->enableLocalLight=0 on Low (skips tile point-light loop)
         words[n++] = (game_code_word){main, 0x174ce58u, preset == 2 ? 0xb9401508u : 0x2a1f03e8u, {0xb9401508u, 0x2a1f03e8u}}; // FxRenderOption->localLightShadowCount=0 on Low/Med
+        if (shadow_v110) {
+            static const uint32_t shadow_q_v110[71] = {
+                0x1790a58u, 0x1790ebcu, 0x1792884u, 0x1773518u, 0x176b330u, 0x176c0fcu, 0x172c54cu, 0x172c61cu,
+                0x17ae92cu, 0x17ae93cu, 0x176b324u, 0x176b538u, 0x176b6c8u, 0x1785bc8u, 0x172c530u, 0x179d5dcu,
+                0x172c0d4u, 0x172c104u, 0x1785ba4u, 0x1313628u, 0x1764484u, 0x17895d4u, 0x17895f0u, 0x177d798u,
+                0x172ae38u, 0x172b46cu, 0x1783288u, 0x1703a58u, 0x172fe20u, 0x172fe30u, 0x17cbd0cu, 0x17cbd28u,
+                0x17cbd2cu, 0x17cc244u, 0x17cc27cu, 0x17cc280u, 0x17ce7bcu, 0x17cef20u, 0x178217cu, 0x17cf024u,
+                0x17cf018u, 0x17cefe0u, 0x17cefe4u, 0x17cf0c0u, 0x17d2e3cu, 0x17c7a0cu, 0x17bed4cu, 0x17bed68u,
+                0x17bed6cu, 0x17bf06cu, 0x17bf094u, 0x17bf098u, 0x17c0f14u, 0x17c0f3cu, 0x17c0f44u, 0x17c0f50u,
+                0x17c2950u, 0x17c2970u, 0x17c2974u, 0x131f394u, 0x131f39cu, 0x55c810u, 0x55c818u, 0x55c754u,
+                0x55c758u, 0x55c75cu, 0x55c760u, 0x170222cu, 0x170223cu, 0x17e48bcu, 0x17e34d8u,
+            };
+            for (unsigned i = 0; i < 71 && i < n; i++) words[i].off = shadow_q_v110[i];
+        }
         if (!game_code_apply_words(words, n, preset)) return;
         LOG("[quality] applied verified Shadow graphics preset: %s (bloom=%s, detail=%s, local_shadow=%s, ssr=%s, refl/decals/clouds/scatter/hfog=%s, ssao=%s, local_lights=%s, shadows=%s)",
             names[preset],
@@ -1134,11 +1156,13 @@ void dm_game_quality_patch(int preset) {
             preset == 0 ? "off" : "on",
             preset == 0 ? "off(cached+all)" : preset == 1 ? "512x512x2(cached)" : "1024x1024x2(cached)");
     } else {
-        // Sonic Generations (main cf18321e): shadow map size, g_BlurRate motion/boost blur, g_UseFXAA, and g_LightScatteringMode.
-        words[n++] = (game_code_word){main, 0x2282c30u, preset == 0 ? 0x52800029u : preset == 1 ? 0x52800049u : 0xb95fc289u, {0xb95fc289u, 0x52800049u, 0x52800029u}};
-        words[n++] = (game_code_word){main, 0x228a8e4u, preset == 2 ? 0x0d408180u : 0xd503201fu, {0x0d408180u, 0xd503201fu}};
-        words[n++] = (game_code_word){main, 0x228b170u, preset == 0 ? 0x2a1f03ecu : 0x3956818cu, {0x3956818cu, 0x2a1f03ecu}};
-        words[n++] = (game_code_word){main, 0x2286fa8u, preset == 0 ? 0xd503201fu : 0x6e040420u, {0x6e040420u, 0xd503201fu}}; // g_LightScatteringMode = 0.0f on Low
+        // Sonic Generations (main cf18321e v1.00 / d91c6750 v1.10): shadow map size, g_BlurRate motion/boost blur, g_UseFXAA, and g_LightScatteringMode.
+        if (sonic_v0) {
+            words[n++] = (game_code_word){main, 0x2282c30u, preset == 0 ? 0x52800029u : preset == 1 ? 0x52800049u : 0xb95fc289u, {0xb95fc289u, 0x52800049u, 0x52800029u}};
+        }
+        words[n++] = (game_code_word){main, sonic_v110 ? 0x228adc4u : 0x228a8e4u, preset == 2 ? 0x0d408180u : 0xd503201fu, {0x0d408180u, 0xd503201fu}};
+        words[n++] = (game_code_word){main, sonic_v110 ? 0x228b650u : 0x228b170u, preset == 0 ? 0x2a1f03ecu : 0x3956818cu, {0x3956818cu, 0x2a1f03ecu}};
+        words[n++] = (game_code_word){main, sonic_v110 ? 0x2287488u : 0x2286fa8u, preset == 0 ? 0xd503201fu : 0x6e040420u, {0x6e040420u, 0xd503201fu}}; // g_LightScatteringMode = 0.0f on Low
         if (!game_code_apply_words(words, n, preset)) return;
         LOG("[quality] applied verified Sonic graphics preset: %s (shadows=%s, blur=%s, fxaa=%s, scatter=%s)",
             names[preset],
@@ -1316,10 +1340,12 @@ int dm_game_pad_layout_patch(int xbox) {
     module_t *main = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
     if (!main) return 0;
-    if (!strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a")) {
-        game_code_word w = {main, 0x60d710u, xbox ? 0x12197908u : 0x321a0108u, {0x321a0108u, 0x12197908u}};
+    int shadow_v0 = !strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a");
+    int shadow_v110 = !strcmp(main->build_id, "c8cdbfd621a6b29b9ddfa452d2ca705e");
+    if (shadow_v0 || shadow_v110) {
+        game_code_word w = {main, shadow_v110 ? 0x64cd70u : 0x60d710u, xbox ? 0x12197908u : 0x321a0108u, {0x321a0108u, 0x12197908u}};
         if (!game_code_apply_words(&w, 1, xbox ? 1 : 0)) return -1;
-        if (main->size > 0x2a224f8u) {
+        if (shadow_v0 && main->size > 0x2a224f8u) {
             uint8_t **slot = *(uint8_t ***)(main->base + 0x2a224f0u);
             if (slot && *slot) {
                 if (xbox) (*slot)[24] &= (uint8_t)~0x40u;
@@ -1329,7 +1355,8 @@ int dm_game_pad_layout_patch(int xbox) {
         LOG("[input] applied Shadow UI confirm/cancel layout: %s", xbox ? "Xbox (Bottom=Confirm, Right=Cancel)" : "Nintendo (Right=Confirm, Bottom=Cancel)");
         if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
         return 1;
-    } else if (!strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f")) {
+    } else if (!strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f") || !strcmp(main->build_id, "d91c67509c6aed8d949e33c6b1aee307")) {
+        int sonic_v110 = !strcmp(main->build_id, "d91c67509c6aed8d949e33c6b1aee307");
         static const struct { uint32_t off, orig; } sonic_icon_sites[] = {
             {0x0eb636cu, 0x39407d08u}, {0x0eda778u, 0x39407d08u}, {0x0f07cd0u, 0x39407d08u}, {0x0f141ccu, 0x39407d08u},
             {0x0f33ba8u, 0x39407d08u}, {0x0f72778u, 0x39407d08u}, {0x0f72890u, 0x39407d08u}, {0x0f729a4u, 0x39407d08u},
@@ -1342,19 +1369,34 @@ int dm_game_pad_layout_patch(int xbox) {
             {0x1eb3134u, 0x39407d08u}, {0x1eb3190u, 0x39407d08u}, {0x1eb38f4u, 0x39407d08u}, {0x1ebe4c4u, 0x39407d08u},
             {0x1ebf690u, 0x39407d08u}, {0x1ebf6ecu, 0x39407d08u}, {0x1ec283cu, 0x39407d08u}, {0x2195040u, 0x39407d08u},
         };
-        const unsigned n_icons = sizeof sonic_icon_sites / sizeof sonic_icon_sites[0];
+        static const struct { uint32_t off, orig; } sonic_icon_sites_v110[] = {
+            {0x0eb636cu, 0x39407d08u}, {0x0eda778u, 0x39407d08u}, {0x0f07cd0u, 0x39407d08u}, {0x0f141ccu, 0x39407d08u},
+            {0x0f33ba8u, 0x39407d08u}, {0x0f72778u, 0x39407d08u}, {0x0f72890u, 0x39407d08u}, {0x0f729a4u, 0x39407d08u},
+            {0x0f72ac0u, 0x39407d08u}, {0x0f72bd4u, 0x39407d08u}, {0x0f72cf0u, 0x39407d08u}, {0x0f779e8u, 0x39407d08u},
+            {0x0fea90cu, 0x39407d08u}, {0x100d37cu, 0x39407d08u}, {0x100dc04u, 0x39407d08u}, {0x10259c0u, 0x39407d08u},
+            {0x102a010u, 0x39407d08u}, {0x19ab25cu, 0x39407d08u}, {0x19ab378u, 0x39407d08u}, {0x19ab64cu, 0x39407d08u},
+            {0x19abbacu, 0x39407d08u}, {0x19abd60u, 0x39407d08u}, {0x19abf04u, 0x39407d08u}, {0x19ac234u, 0x39407d08u},
+            {0x19ac364u, 0x39407d08u}, {0x19b2bbcu, 0x39407d08u}, {0x1eb3994u, 0x39407d08u}, {0x1eb39f0u, 0x39407d08u},
+            {0x1eb4174u, 0x39407d08u}, {0x1ebee84u, 0x39407d08u}, {0x1ec0050u, 0x39407d08u}, {0x1ec00acu, 0x39407d08u},
+            {0x1ec31fcu, 0x39407d08u}, {0x2195510u, 0x39407d08u},
+        };
+        const unsigned n_icons = sonic_v110
+            ? (unsigned)(sizeof sonic_icon_sites_v110 / sizeof sonic_icon_sites_v110[0])
+            : (unsigned)(sizeof sonic_icon_sites / sizeof sonic_icon_sites[0]);
         game_code_word cwords[sizeof sonic_icon_sites / sizeof sonic_icon_sites[0] + 2];
         memset(cwords, 0, sizeof cwords);
         for (unsigned i = 0; i < n_icons; i++) {
+            uint32_t ioff = sonic_v110 ? sonic_icon_sites_v110[i].off : sonic_icon_sites[i].off;
+            uint32_t iorig = sonic_v110 ? sonic_icon_sites_v110[i].orig : sonic_icon_sites[i].orig;
             cwords[i].m = main;
-            cwords[i].off = sonic_icon_sites[i].off;
-            cwords[i].want = xbox ? 0x52800028u : sonic_icon_sites[i].orig; // mov w8, #1 (Xbox) vs ldrb w8, [x*, #31]
-            cwords[i].was[0] = sonic_icon_sites[i].orig;
+            cwords[i].off = ioff;
+            cwords[i].want = xbox ? 0x52800028u : iorig; // mov w8, #1 (Xbox) vs ldrb w8, [x*, #31]
+            cwords[i].was[0] = iorig;
             cwords[i].was[1] = 0x52800028u;
         }
         // Boot init (InputConfig[31] = 1 Xbox vs 5 Switch) and Options reset-to-default (byte 31).
-        cwords[n_icons] = (game_code_word){main, 0x01db4c84u, xbox ? 0x72a6402bu : 0x72a640abu, {0x72a640abu, 0x72a6402bu}};
-        cwords[n_icons + 1] = (game_code_word){main, 0x01eb0ee0u, xbox ? 0x52802008u : 0x5280a008u, {0x5280a008u, 0x52802008u}};
+        cwords[n_icons] = (game_code_word){main, sonic_v110 ? 0x01db5454u : 0x01db4c84u, xbox ? 0x72a6402bu : 0x72a640abu, {0x72a640abu, 0x72a6402bu}};
+        cwords[n_icons + 1] = (game_code_word){main, sonic_v110 ? 0x01eb1740u : 0x01eb0ee0u, xbox ? 0x52802008u : 0x5280a008u, {0x5280a008u, 0x52802008u}};
         static const struct { uint32_t off, stock, xb; } sonic_ro_entries[] = {
             // bitmask_table (0x257ffd4..0x257ffe0): A=1, B=2, X=8, Y=16 <-> Xbox Bottom=2, Right=1, Left=16, Top=8
             {0x257ffd4u, 1u, 2u}, {0x257ffd8u, 2u, 1u}, {0x257ffdcu, 8u, 16u}, {0x257ffe0u, 16u, 8u},
@@ -1367,14 +1409,15 @@ int dm_game_pad_layout_patch(int xbox) {
         if (g_sonic_boot_xbox < 0) g_sonic_boot_xbox = xbox ? 1 : 0;
         game_rodata_word rwords[sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]];
         memset(rwords, 0, sizeof rwords);
+        uint32_t ro_delta = sonic_v110 ? 0x10a0u : 0u;
         for (unsigned i = 0; i < sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]; i++) {
             rwords[i].m = main;
-            rwords[i].off = sonic_ro_entries[i].off;
+            rwords[i].off = sonic_ro_entries[i].off + ro_delta;
             rwords[i].want = g_sonic_boot_xbox ? sonic_ro_entries[i].xb : sonic_ro_entries[i].stock;
             rwords[i].stock = sonic_ro_entries[i].stock;
             rwords[i].alt = sonic_ro_entries[i].xb;
         }
-        if (!game_pad_apply_words(cwords, sizeof cwords / sizeof cwords[0],
+        if (!game_pad_apply_words(cwords, n_icons + 2,
                                   rwords, sizeof rwords / sizeof rwords[0], xbox ? 1 : 0)) return -1;
         LOG("[input] applied Sonic UI prompts & controls layout: %s", xbox ? "Xbox (Bottom=Confirm/Jump, Right=Cancel/Stomp)" : "Nintendo (Right=Confirm, Bottom=Jump)");
         if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();

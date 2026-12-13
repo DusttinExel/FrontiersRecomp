@@ -130,7 +130,7 @@ static void front_jni_clear(JNIEnv *env) {
 // so LTPO panels (e.g. OnePlus 120 Hz) stop pinning the surface to 60 Hz when 120 FPS is selected.
 static void front_apply_display_mode_ui(ANativeActivity *act, int target_hz) {
     if (!act || !act->vm || !act->clazz) return;
-    if (target_hz <= 0) target_hz = 60;
+    if (target_hz <= 0) return;
     JNIEnv *env = NULL;
     if ((*act->vm)->GetEnv(act->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) return;
 
@@ -251,12 +251,21 @@ static void front_apply_display_mode_ui(ANativeActivity *act, int target_hz) {
                 jfieldID f_mode = lp_cls ? (*env)->GetFieldID(env, lp_cls, "preferredDisplayModeId", "I") : NULL;
                 jfieldID f_rate = lp_cls ? (*env)->GetFieldID(env, lp_cls, "preferredRefreshRate", "F") : NULL;
                 if (lp_cls) (*env)->DeleteLocalRef(env, lp_cls);
-                if (f_mode) (*env)->SetIntField(env, lp, f_mode, best_id);
-                else front_jni_clear(env);
-                if (f_rate) (*env)->SetFloatField(env, lp, f_rate, target_hz > 65 ? (jfloat)target_hz : best_hz);
-                else front_jni_clear(env);
-                (*env)->CallVoidMethod(env, win, m_set_attr, lp);
-                front_jni_clear(env);
+                jint cur_mode_id = f_mode ? (*env)->GetIntField(env, lp, f_mode) : best_id;
+                if ((*env)->ExceptionCheck(env)) { front_jni_clear(env); cur_mode_id = best_id; }
+                jfloat cur_rate = f_rate ? (*env)->GetFloatField(env, lp, f_rate) : 0.0f;
+                if ((*env)->ExceptionCheck(env)) { front_jni_clear(env); cur_rate = 0.0f; }
+                jfloat want_rate = target_hz > 65 ? (jfloat)target_hz : best_hz;
+                int diff_mode = f_mode && cur_mode_id != best_id;
+                int diff_rate = f_rate && fabsf(cur_rate - want_rate) >= 0.5f;
+                if (diff_mode || diff_rate) {
+                    if (f_mode) (*env)->SetIntField(env, lp, f_mode, best_id);
+                    else front_jni_clear(env);
+                    if (f_rate) (*env)->SetFloatField(env, lp, f_rate, want_rate);
+                    else front_jni_clear(env);
+                    (*env)->CallVoidMethod(env, win, m_set_attr, lp);
+                    front_jni_clear(env);
+                }
                 (*env)->DeleteLocalRef(env, lp);
             } else {
                 front_jni_clear(env);
