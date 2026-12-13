@@ -994,7 +994,17 @@ static int zc_uncached(void) {
 // DM_VK_ZEROCOPY_MAX_MB=<n>: pools bigger than n MB are copied, not zero-copy, and kept whole (a copied pool takes no hardware buffer, so no chunks). The Legion Y700
 // 2023's gralloc aborts the process (no error returned) allocating a hardware buffer for Unicorn Overlord's 860 MB pool, while its pools up to 250 MB are fine
 static int zc_over(uint64_t size) { static uint64_t m = 1; if (m == 1) { const char *e = getenv("DM_VK_ZEROCOPY_MAX_MB"); m = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0; } return m && size > m; }
-static int zc_off(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_NO_ZEROCOPY") != NULL; return v || atomic_load(&g_zc_broken); }   // DM_VK_NO_ZEROCOPY (set at all) or EACCES mmap: every pool copied
+static int zc_off(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_NO_ZEROCOPY");
+        if (e) v = *e ? (atoi(e) != 0) : 1;
+        else v = !strcmp(vk_driver_kind(), "mali");
+        if (v) VKLOG("zero-copy disabled (%s): using copied pools with explicit cache sync",
+                     e ? "DM_VK_NO_ZEROCOPY" : vk_driver_kind());
+    }
+    return v || atomic_load(&g_zc_broken);
+}   // DM_VK_NO_ZEROCOPY or Arm Mali / EACCES mmap: every pool copied
 static int zc_low_ram(void) {
     static int v = -1;
     if (v < 0) {
@@ -1012,10 +1022,11 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     uint64_t a = (uint64_t)(uintptr_t)mem; int whole = ((a | size) & 0xfff) || zc_over(size);   // copied in one piece
     uint64_t c = whole ? size : zc_chunk_size(); int m = zc_lazy_mode();
     static uint64_t pg; if (!pg) pg = (uint64_t)getpagesize();   // (a 16 KB-page kernel: a pool only 4 KB-aligned is not swapped in place, it is copied as before)
-    // (zero copy off: no lazy pools, and no uncached-read check either)
-    if (!zc_off()) (void)zc_uncached();
-    int lazy = !whole && !zc_off() && !((a | size) & (pg - 1)) && m &&
-               (m >= 2 || (size > c ? (m == 1 || zc_uncached() || zc_low_ram()) : zc_uncached())) &&
+    // (zero copy off: no uncached-read check needed)
+    int zoff = zc_off();
+    if (!zoff) (void)zc_uncached();
+    int lazy = !whole && !((a | size) & (pg - 1)) && m &&
+               (zoff ? (size > c || zc_low_ram()) : (m >= 2 || (size > c ? (m == 1 || zc_uncached() || zc_low_ram()) : zc_uncached()))) &&
                nvn_dirty_tracked(mem, size);
     for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size, lazy);
     if (size > c) VKLOG("memory pool %p +%#llx: %llu chunks of at most %#llx%s", mem, (unsigned long long)size, (unsigned long long)((size + c - 1) / c), (unsigned long long)c, lazy ? " (lazy)" : "");
@@ -1069,9 +1080,10 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     for (int j = 0; j < g_npool && !inner; j++) inner = g_pool[j].zero_copy && g_pool[j].base != base && g_pool[j].lo < p->hi && g_pool[j].hi > p->lo;
     pthread_rwlock_unlock(&g_pool_mu);
     if (!inner) pthread_mutex_unlock(&g_nest_mu);
-    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : zc_off() ? -4 : zc_over(end - base) ? -5 : lazy ? (p->lazy = 1, 0) : pool_zero_copy(p, (uint8_t *)mem, size, 0, NULL);
+    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : lazy ? (p->lazy = 1, 0) : zc_off() ? -4 : zc_over(end - base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size, 0, NULL);
     if (zc) {
-        static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
+        if (zc != -4) { static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc); }
+        else { static int said4; if (!said4++) VKLOG("memory pool %p +%#llx: using copied pool with cache sync", mem, (unsigned long long)size); }
         VKCHK(pool_copied_alloc_auto(p, size));
     }
     pthread_rwlock_wrlock(&g_pool_mu);
@@ -1120,8 +1132,8 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
     if (st == 1) {
         vkpool_t q; memset(&q, 0, sizeof q); zcin_t in = {inr, inn};
         int copied_fb = 0;
-        rc = pool_zero_copy(&q, (uint8_t *)(uintptr_t)lo, size, 1, &in);
-        if (rc < 0 && ((rc == -1 && atomic_load(&g_zc_broken)) || p->lazy_n + 1 >= LAZY_TRIES)) {
+        rc = zc_off() ? -4 : pool_zero_copy(&q, (uint8_t *)(uintptr_t)lo, size, 1, &in);
+        if (rc < 0 && (rc == -4 || (rc == -1 && atomic_load(&g_zc_broken)) || p->lazy_n + 1 >= LAZY_TRIES)) {
             if (!pool_copied_alloc_auto(&q, size)) {
                 q.lo = lo; q.hi = lo + size;
                 q.baseline = malloc(size);
