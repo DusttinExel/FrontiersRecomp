@@ -214,6 +214,7 @@ static inline int ov_menu_state_fps(int state) { return (state >> 29) & 3; }
 static const char *const OVM_TARGET_VALUES[] = {"Default", "30 FPS", "60 FPS", "120 FPS"};
 int dm_menu_state(void);
 void dm_driver_label(char *out, int cap);
+void dm_menu_diag_label(char *out, int cap);
 enum { OVX_IDLE, OVX_BUSY, OVX_DONE, OVX_NOSAVE, OVX_FAILED };   // Export save: the button; copying; the export's name; the game has not saved yet; failed
 int dm_save_note(char *out, int cap);   // front_android.c: the outcome (OVX_*) and the last export's name, or why it failed
 static inline float ov_menu_scale(void) { float s = dm_overlay_scale(), fit = 0.84f / (OVM_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD); return s < fit ? s : fit; }

@@ -999,12 +999,12 @@ static int zc_off(void) {
     if (v < 0) {
         const char *e = getenv("DM_VK_NO_ZEROCOPY");
         if (e) v = *e ? (atoi(e) != 0) : 1;
-        else v = !strcmp(vk_driver_kind(), "mali");
+        else v = 0;
         if (v) VKLOG("zero-copy disabled (%s): using copied pools with explicit cache sync",
                      e ? "DM_VK_NO_ZEROCOPY" : vk_driver_kind());
     }
     return v || atomic_load(&g_zc_broken);
-}   // DM_VK_NO_ZEROCOPY or Arm Mali / EACCES mmap: every pool copied
+}   // DM_VK_NO_ZEROCOPY or EACCES mmap: every pool copied
 static int zc_low_ram(void) {
     static int v = -1;
     if (v < 0) {

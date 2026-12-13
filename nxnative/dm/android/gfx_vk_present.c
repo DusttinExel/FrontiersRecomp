@@ -569,7 +569,7 @@ static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, in
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
 // its height, about 2.7 mm on a 6.7" phone and 3.6 mm on the 8.8" tablet) and smaller only when the widest row would not fit beside its control
-static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
+static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
 static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select"};   // the rows that are a button: its word
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
@@ -682,6 +682,10 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             char value[32]; dm_menu_pad_label(value, (int)sizeof value);
             float bw = cv_text_w(value, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, value, 0, 0, is);
+        } else if (it == OVM_DIAGNOSTICS) {
+            char value[32]; dm_menu_diag_label(value, (int)sizeof value);
+            float bw = cv_text_w(value, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, value, strcmp(value, "Off") != 0, 0, is);
         } else {   // a switch
             int on = st >> (it == OVM_OVERLAY ? 0 : it == OVM_RUMBLE ? 1 : it == OVM_DIAGNOSTICS ? OVM_DIAGNOSTICS_BIT : 3) & 1; float sx0 = x1 - sw;
             cv_rrect(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? C_ACCENT : C_OFF);

@@ -341,24 +341,47 @@ static const char *const LAYOUT_NAMES[2] = {"tablet", "phone"};
 static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp(OV_LAYOUTS[0][i].name, n)) return i; return -1; }
 int dm_opmode(void);   // hle_oe.c: the operation mode selected independently of internal resolution
 static _Atomic int g_target_fps, g_graphics_diagnostics;
+enum { DIAG_MODE_COUNT = 6 };
+static const char *const DIAG_MODE_NAMES[DIAG_MODE_COUNT] = {
+    "Off", "Timing", "Flat VS", "DynRP+Raw", "NoCull", "NoZeroCopy"
+};
+void dm_menu_diag_label(char *out, int cap) {
+    int m = atomic_load(&g_graphics_diagnostics);
+    if (m < 0 || m >= DIAG_MODE_COUNT) m = 0;
+    snprintf(out, (size_t)cap, "%s", DIAG_MODE_NAMES[m]);
+}
 void nvn_present_config(int hz, int display_mode);
 static void graphics_diagnostics_start(void) {
-    if (!atomic_load(&g_graphics_diagnostics)) return;
-    char path[700];
-    snprintf(path, sizeof path, "%s/fps-timing.tsv", g_root);
-    setenv("DM_NVN_TSV", path, 1);
-    setenv("DM_NVN_TSV_CALLS", "0", 1);
-    // The TSV already stores every frame; avoid one synchronous log write per dropped frame.
-    unsetenv("DM_SLOWFRAME");
-    setenv("DM_VK_SAMP_LOG", "128", 1);
-    setenv("DM_VK_PIPE_LOG", "2", 0);
-    setenv("DM_VK_LOG_UPLOADS", "1", 1);
-    setenv("DM_VK_LOG_SPARSE", "1", 1);
-    setenv("DM_VK_MEM_DIAG", "1", 1);
-    setenv("DM_VK_PRESENT_EXTENTS", "1", 0);
-    // Frame dumps perform synchronous GPU readback. Keep them opt-in via
-    // env.txt so ordinary timing captures do not stall a loading transition.
-    LOG("[graphics] timing diagnostics enabled");
+    int m = atomic_load(&g_graphics_diagnostics);
+    if (m <= 0 || m >= DIAG_MODE_COUNT) return;
+    if (m == 1) {
+        char path[700];
+        snprintf(path, sizeof path, "%s/fps-timing.tsv", g_root);
+        setenv("DM_NVN_TSV", path, 1);
+        setenv("DM_NVN_TSV_CALLS", "0", 1);
+        // The TSV already stores every frame; avoid one synchronous log write per dropped frame.
+        unsetenv("DM_SLOWFRAME");
+        setenv("DM_VK_SAMP_LOG", "128", 1);
+        setenv("DM_VK_PIPE_LOG", "2", 0);
+        setenv("DM_VK_LOG_UPLOADS", "1", 1);
+        setenv("DM_VK_LOG_SPARSE", "1", 1);
+        setenv("DM_VK_MEM_DIAG", "1", 1);
+        setenv("DM_VK_PRESENT_EXTENTS", "1", 0);
+        // Frame dumps perform synchronous GPU readback. Keep them opt-in via
+        // env.txt so ordinary timing captures do not stall a loading transition.
+    } else if (m == 2) {
+        setenv("DM_VK_X_FLAT_VS", "ffffffffffffffff:1", 1);
+    } else if (m == 3) {
+        setenv("DM_VK_RP", "0", 1);
+        setenv("DM_VK_FP16", "0", 1);
+        setenv("DM_VK_MALI_UBO_SSBO", "0", 1);
+        setenv("DM_VK_QUIRK_MALI_UBO_DYN_COMP", "0", 1);
+    } else if (m == 4) {
+        setenv("DM_VK_NOCULL", "1", 1);
+    } else if (m == 5) {
+        setenv("DM_VK_NO_ZEROCOPY", "1", 1);
+    }
+    LOG("[diag] diagnostic profile active: %s (%d)", DIAG_MODE_NAMES[m], m);
 }
 static const int TARGET_FPS[] = {0, 30, 60, 120};
 static _Atomic int g_set_render_scale = 2; // 0=0.50x, 1=0.75x, 2=1.00x of the selected internal resolution
@@ -738,7 +761,7 @@ static void settings_load(void) {
     } else {
     while (fgets(line, sizeof line, f)) { int v; if (sscanf(line, "overlay=%d", &v) == 1) atomic_store(&g_set_overlay, v != 0); else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
-        else if (sscanf(line, "graphics_diagnostics=%d", &v) == 1) atomic_store(&g_graphics_diagnostics, v == 1);
+        else if (sscanf(line, "graphics_diagnostics=%d", &v) == 1) atomic_store(&g_graphics_diagnostics, (v >= 0 && v < DIAG_MODE_COUNT) ? v : 0);
         else if (sscanf(line, "lsfg_mode=%d", &v) == 1) { extern void vk_fg_set_mode(int); vk_fg_set_mode(v); }
         else if (sscanf(line, "target_fps=%d", &v) == 1) {
             for (int i = 1; i < 4; i++) if (v == TARGET_FPS[i]) {
@@ -1758,7 +1781,7 @@ int dm_menu_state(void) {
     if (atomic_load(&g_sp_on)) return OVS_ST | (atomic_load(&g_sp_hi) + 1) << 4 | (atomic_load(&g_sp_ver) & 255) << 20;
     int tab = atomic_load(&g_menu_tab);
     return atomic_load(&g_set_overlay) | atomic_load(&g_set_rumble) << 1 | (dm_opmode() != 0) << 2 | atomic_load(&g_set_fps) << 3 | (atomic_load(&g_menu_hi) + 1) << 4 |
-           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) | ((atomic_load(&g_drv_ver) & 7) << 13) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | (atomic_load(&g_adrenotools_present) || atomic_load(&g_turnip_allowed)) << 27 | atomic_load(&g_graphics_diagnostics) << OVM_DIAGNOSTICS_BIT) : tab == 1 ? (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24) : 0) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
+           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) | ((atomic_load(&g_drv_ver) & 7) << 13) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | (atomic_load(&g_adrenotools_present) || atomic_load(&g_turnip_allowed)) << 27 | (atomic_load(&g_graphics_diagnostics) & 1) << OVM_DIAGNOSTICS_BIT) : tab == 1 ? (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24) : 0) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
 }
 int dm_overlay_fps(void) { return atomic_load(&g_set_fps) && !atomic_load(&g_menu); }   // gfx_vk_present.c draws the counter (not while the menu holds the game)
 static void menu_open(int hi) {
@@ -1829,7 +1852,7 @@ static void menu_do(int item) {
     else if (item == OVM_FPS) { atomic_store(&g_set_fps, !atomic_load(&g_set_fps)); settings_save(); }
     else if (item == OVM_FSR) { graphics_fsr_apply((atomic_load(&g_set_fsr) + 1) % 3); settings_save(); }
     else if (item == OVM_QUALITY) { graphics_quality_apply((atomic_load(&g_set_quality) + 1) % 3, 1); settings_save(); }
-    else if (item == OVM_DIAGNOSTICS) { atomic_store(&g_graphics_diagnostics, !atomic_load(&g_graphics_diagnostics)); settings_save(); }
+    else if (item == OVM_DIAGNOSTICS) { atomic_store(&g_graphics_diagnostics, (atomic_load(&g_graphics_diagnostics) + 1) % DIAG_MODE_COUNT); settings_save(); }
     else if (item == OVM_TARGET) {
         int t = (atomic_load(&g_target_fps) + 1) % 4;
         atomic_store(&g_target_fps, t);
