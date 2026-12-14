@@ -76,7 +76,8 @@ static VkDeviceSize scratch_blk_size(void) {
         env_mb = (e && atoi(e) > 0) ? atoi(e) : 0;
     }
     if (env_mb > 0) return (VkDeviceSize)env_mb << 20;
-    return vk_sys_ram_mb() <= 6656ull ? (4u << 20) : (8u << 20);
+    uint64_t ram = vk_sys_ram_mb();
+    return ram <= 4608ull ? (2u << 20) : ram <= 6656ull ? (4u << 20) : (8u << 20);
 }
 
 // DM_VK_MEM_DIAG=1 at startup: observe copied-pool costs without changing memory protection or rendering.
@@ -1004,7 +1005,7 @@ static int zc_off(void) {
     if (v < 0) {
         const char *e = getenv("DM_VK_NO_ZEROCOPY");
         if (e) v = *e ? (atoi(e) != 0) : 1;
-        else v = (!strcmp(vk_driver_kind(), "mali") && dm_program_index() == 1);
+        else v = (!strcmp(vk_driver_kind(), "mali") && dm_program_index() == 1 && vk_sys_ram_mb() > 4608ull);
         if (v) VKLOG("zero-copy disabled (%s): using copied pools with explicit cache sync",
                      e ? "DM_VK_NO_ZEROCOPY" : "mali sonic");
     }

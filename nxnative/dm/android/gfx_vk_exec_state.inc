@@ -206,4 +206,4 @@ static void x_read(void) { cpu_ready_config(); const char *c = getenv("DM_VK_CB_
     g_x_nskipfs = 0; for (const char *q = getenv("DM_VK_X_SKIPFS"); q && *q && g_x_nskipfs < 16;) { char *n; uint64_t v = strtoull(q, &n, 16); if (n == q) break; if (v) g_x_skipfs[g_x_nskipfs++] = v; q = *n ? n + 1 : n; }
     g_x_cutfs = (e = getenv("DM_VK_X_CUTFS")) ? strtoull(e, NULL, 16) : 0;
     g_fast_load = !((e = getenv("DM_VK_FAST_LOAD")) && !atoi(e));
-    g_persist_desc = !((e = getenv("DM_VK_PERSIST_DESC")) && !atoi(e)); }
+    g_persist_desc = (e = getenv("DM_VK_PERSIST_DESC")) ? (atoi(e) != 0) : (vk_sys_ram_mb() > 4608ull); }

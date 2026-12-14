@@ -604,8 +604,14 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
     im->levels = d->levels ? d->levels : 1; im->orig_levels = im->levels; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
     if (bc_half_eligible(t, f)) {
-        uint8_t sh = (im->orig_levels > 2 && (d->width >= 1024 || d->height >= 1024) &&
-                      (vk_sys_ram_mb() <= 6656ull || vk_is_mali_low())) ? 2u : 1u;
+        uint64_t ram = vk_sys_ram_mb();
+        int is_btn_atlas = (d->width == 768 && d->height == 640) || (d->width == 1344 && d->height == 576);
+        uint8_t sh = 1u;
+        if (!is_btn_atlas) {
+            if (ram <= 4608ull && (d->width >= 512 || d->height >= 512)) sh = 2u;
+            else if (im->orig_levels > 2 && (d->width >= 1024 || d->height >= 1024) &&
+                     (ram <= 6656ull || vk_is_mali_low())) sh = 2u;
+        }
         im->bc_half = sh;
         im->w = im->w > (1u << sh) ? (im->w >> sh) : 1;
         im->h = im->h > (1u << sh) ? (im->h >> sh) : 1;
@@ -748,16 +754,27 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
             }
         }
     } else if (im->bc_half) {
-        uint32_t sw = t->d.width ? (uint32_t)t->d.width : 1, sh = t->d.height ? (uint32_t)t->d.height : 1;
+        unsigned slv = (im->bc_half == 2 && im->orig_levels == 2) ? 1u : 0u;
+        uint32_t sw = t->d.width ? ((uint32_t)t->d.width >> slv) : 1; if (!sw) sw = 1;
+        uint32_t sh = t->d.height ? ((uint32_t)t->d.height >> slv) : 1; if (!sh) sh = 1;
+        uint32_t dsh = (uint32_t)im->bc_half - slv;
         uint32_t bx = (sw + bw - 1) / bw, by = (sh + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by;
         size_t strip_bytes = (size_t)sw * (sh < VK_BC_STRIP_ROWS ? sh : VK_BC_STRIP_ROWS) * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
+        uint32_t half_w = sw > 1 ? sw >> 1 : 1, half_h = sh > 1 ? sh >> 1 : 1;
         for (unsigned ly = 0; ly < im->layers; ly++) {
             uint8_t *blocks = malloc(slab), *full = malloc(strip_bytes);
-            if (!blocks || !full) { free(blocks); free(full); free(copy); return; }
-            if (nvn_deswizzle(&t->d, 0, ly, mem, blocks, pitch)) { free(blocks); free(full); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
-            maybe_swap_shadow_btnimg(im, t, 0, ly, slab, blocks);
+            uint8_t *half_buf = dsh >= 2 ? malloc((size_t)half_w * half_h * f->dbpp) : NULL;
+            if (!blocks || !full || (dsh >= 2 && !half_buf)) { free(blocks); free(full); free(half_buf); free(copy); return; }
+            if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { free(blocks); free(full); free(half_buf); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            if (slv == 0) maybe_swap_shadow_btnimg(im, t, 0, ly, slab, blocks);
             VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch(half_bytes, 16, &sb, &so);
-            vk_bc_decode_half(f, blocks, pitch, sw, sh, full, dst); free(blocks); free(full);
+            if (dsh >= 2) {
+                vk_bc_decode_half(f, blocks, pitch, sw, sh, full, half_buf);
+                vk_bc_downsample_2x(f, half_buf, half_w, half_h, dst);
+            } else {
+                vk_bc_decode_half(f, blocks, pitch, sw, sh, full, dst);
+            }
+            free(blocks); free(full); free(half_buf);
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, ly, 1}, {0, 0, 0}, {im->w, im->h, 1}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
