@@ -361,7 +361,26 @@ void vk_pass_dump_poll(uint64_t done_fence) {   // gfx_vk_present.c, every prese
 // DM_VK_CRUMBS=1 (start-up), for a device lost (a GPU hang): every pass end and dispatch writes {submission, pass} into host-visible memory after a full barrier, and the host
 // keeps the shaders each pass drew with; when the device is lost (vk_crumbs_report), the last work the GPU finished and the passes after it are logged
 static int g_crumbs = -1; static VkBuffer g_crumb_buf; static volatile uint32_t *g_crumb;
-typedef struct { uint32_t sub; int pass, n; uint64_t k[32][3]; } crumb_t; static crumb_t g_cring[512]; static unsigned g_cn;
+enum { CRUMB_RING = 256, CRUMB_MAX_DRAWS = 32 };
+typedef struct {
+    uint64_t vs, fs, rt0, tex0, vb0, ib;
+    uint32_t cnt, inst, vb0_sz;
+    uint16_t draw_idx;
+    uint8_t prim, flags, nbind;
+    int8_t def_slot;
+} crumb_draw_t;
+typedef struct {
+    uint32_t sub;
+    int pass, n, ndraws;
+    uint32_t total_draws, w, h, fmt;
+    uint64_t k[32][3];
+    crumb_draw_t d[CRUMB_MAX_DRAWS];
+} crumb_t;
+static crumb_t g_cring[CRUMB_RING]; static unsigned g_cn;
+static uint32_t g_pdiag_fb_copy, g_pdiag_vb0_sz;
+static uint64_t g_pdiag_vb0;
+static uint8_t g_pdiag_nbind;
+static int8_t g_pdiag_def_slot = -1;
 static int crumbs_on(void) {
     if (g_crumbs < 0) { const char *e = getenv("DM_VK_CRUMBS"); g_crumbs = e && atoi(e);
         if (g_crumbs) { VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
@@ -370,10 +389,35 @@ static int crumbs_on(void) {
             VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, g_crumb_buf, m, 0)); void *p; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); g_crumb = p; g_crumb[0] = 0; } }
     return g_crumbs;
 }
-static crumb_t *crumb_cur(void) { crumb_t *c = &g_cring[(g_cn ? g_cn - 1 : 0) % 512]; uint32_t sub = (uint32_t)mtl_last_fence() + 1;
-    if (!g_cn || c->sub != sub || c->pass != g_sub_pass - 1) { c = &g_cring[g_cn++ % 512]; memset(c, 0, sizeof *c); c->sub = sub; c->pass = g_sub_pass - 1; } return c; }
+static crumb_t *crumb_cur(void) { crumb_t *c = &g_cring[(g_cn ? g_cn - 1 : 0) % CRUMB_RING]; uint32_t sub = (uint32_t)mtl_last_fence() + 1;
+    if (!g_cn || c->sub != sub || c->pass != g_sub_pass - 1) { c = &g_cring[g_cn++ % CRUMB_RING]; memset(c, 0, sizeof *c); c->sub = sub; c->pass = g_sub_pass - 1; } return c; }
 static void crumb_draw(uint64_t a, uint64_t b, uint64_t c3) { if (!crumbs_on()) return; crumb_t *c = crumb_cur();
     for (int i = 0; i < c->n; i++) if (c->k[i][0] == a && c->k[i][1] == b && c->k[i][2] == c3) return; if (c->n < 32) { c->k[c->n][0] = a; c->k[c->n][1] = b; c->k[c->n][2] = c3; c->n++; } }
+static void crumb_record_draw(uint64_t vs, uint64_t fs, uint32_t cnt, uint32_t inst, uint8_t prim, uint8_t idx, uint8_t ind, uint64_t vb0, uint32_t vb0_sz, uint64_t ib, uint8_t nbind, int8_t def_slot) {
+    if (!crumbs_on()) return;
+    crumb_t *c = crumb_cur();
+    c->w = S.pass_w; c->h = S.pass_h; c->fmt = (uint32_t)S.cfmt[0];
+    uint32_t di = c->total_draws++;
+    if (c->ndraws < CRUMB_MAX_DRAWS) {
+        uint8_t same = 0;
+        for (int st = 0; st < 3 && !same; st++)
+            for (int j = 0; j < g_stn[st] && j < 32 && !same; j++)
+                for (int a = 0; a < 9; a++) {
+                    const vkimg_t *im = P_att[a].im;
+                    if (im && im->pool == g_stimg[st][j].pool && g_stimg[st][j].off < im->off + im->size && im->off < g_stimg[st][j].off + g_stimg[st][j].size) { same = 1; break; }
+                }
+        uint8_t fl = (uint8_t)((idx ? 1u : 0u) | (ind ? 2u : 0u) | (same ? 4u : 0u) | (g_pdiag_fb_copy ? 8u : 0u) | (S.rp_pass ? 16u : 0u));
+        c->d[c->ndraws++] = (crumb_draw_t){
+            .vs = vs, .fs = fs,
+            .rt0 = P_att[0].im ? P_att[0].im->off : 0,
+            .tex0 = g_stn[1] > 0 ? g_stimg[1][0].off : 0,
+            .vb0 = vb0, .ib = ib,
+            .cnt = cnt, .inst = inst, .vb0_sz = vb0_sz,
+            .draw_idx = (uint16_t)di,
+            .prim = prim, .flags = fl, .nbind = nbind, .def_slot = def_slot
+        };
+    }
+}
 static void crumb_mark(int dispatch) { if (!crumbs_on()) return; VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
     vkCmdFillBuffer(cb, g_crumb_buf, 0, 4, ((uint32_t)(mtl_last_fence() + 1) & 0xffff) << 16 | (dispatch ? 0x8000u : 0) | ((uint32_t)(g_sub_pass - 1) & 0x7fff)); }
 void vk_crumbs_report(void) {
@@ -381,10 +425,26 @@ void vk_crumbs_report(void) {
     uint32_t v = g_crumb[0], sub = v >> 16, pass = v & 0x7fff;
     VKLOG("[crumbs] the GPU last finished submission %u (low 16 bits) %s %u", sub, v & 0x8000 ? "a dispatch after pass" : "pass", pass);
     int shown = 0;
-    for (unsigned i = g_cn > 512 ? g_cn - 512 : 0; i < g_cn && shown < 12; i++) { crumb_t *c = &g_cring[i % 512];
+    for (unsigned i = g_cn > CRUMB_RING ? g_cn - CRUMB_RING : 0; i < g_cn && shown < 12; i++) { crumb_t *c = &g_cring[i % CRUMB_RING];
         if ((c->sub & 0xffff) < sub || ((c->sub & 0xffff) == sub && c->pass <= (int)pass)) continue;
-        shown++; VKLOG("[crumbs] then submission %u pass %d:", c->sub, c->pass);
-        for (int k = 0; k < c->n; k++) VKLOG("[crumbs]   shaders %016llx %016llx %016llx", (unsigned long long)c->k[k][0], (unsigned long long)c->k[k][1], (unsigned long long)c->k[k][2]); }
+        shown++;
+        if (c->total_draws > 0)
+            VKLOG("[crumbs] then submission %u pass %d (%ux%u fmt %u, %u draws):", c->sub, c->pass, c->w, c->h, c->fmt, c->total_draws);
+        else
+            VKLOG("[crumbs] then submission %u pass %d:", c->sub, c->pass);
+        for (int k = 0; k < c->n; k++) VKLOG("[crumbs]   shaders %016llx %016llx %016llx", (unsigned long long)c->k[k][0], (unsigned long long)c->k[k][1], (unsigned long long)c->k[k][2]);
+        if (shown <= 2 && c->ndraws > 0) {
+            for (int k = 0; k < c->ndraws; k++) {
+                const crumb_draw_t *cd = &c->d[k];
+                VKLOG("[crumbs]   draw #%u: vs %016llx fs %016llx cnt=%u inst=%u prim=%u idx=%u ind=%u nbind=%u def=%d vb0=%#llx(%u) ib=%#llx rt=%#llx tex0=%#llx same=%u fbc=%u rp=%u",
+                      (unsigned)cd->draw_idx, (unsigned long long)cd->vs, (unsigned long long)cd->fs,
+                      cd->cnt, cd->inst, (unsigned)cd->prim, cd->flags & 1u, (cd->flags >> 1) & 1u,
+                      (unsigned)cd->nbind, (int)cd->def_slot, (unsigned long long)cd->vb0, cd->vb0_sz,
+                      (unsigned long long)cd->ib, (unsigned long long)cd->rt0, (unsigned long long)cd->tex0,
+                      (cd->flags >> 2) & 1u, (cd->flags >> 3) & 1u, (cd->flags >> 4) & 1u);
+            }
+        }
+    }
 }
 typedef struct { uint64_t frame, k0, k1; uint32_t w, h, cnt; uint8_t is_cs; } hang_entry_t;
 static hang_entry_t g_hang_ring[16];
@@ -598,7 +658,7 @@ void vk_end_pass(void) {
                     const vkimg_t *im = P_att[a].im;
                     if (im && im->pool == g_stimg[st][j].pool && g_stimg[st][j].off < im->off + im->size && im->off < g_stimg[st][j].off + g_stimg[st][j].size) { same_rt_tex = 1; break; }
                 }
-        uint32_t pflags = (uint32_t)(S.rp_pass ? 1u : 0u) | (((uint32_t)P_ca[0].loadOp & 3u) << 1) | (((uint32_t)P_ca[0].storeOp & 3u) << 3) | ((g_pdiag_ind ? 1u : 0u) << 5) | ((g_pdiag_idx ? 1u : 0u) << 6) | ((same_rt_tex ? 1u : 0u) << 7) | ((g_pdiag_prim & 0xffu) << 8) | (((uint32_t)S.color.blend_en & 0xffu) << 16);
+        uint32_t pflags = (uint32_t)(S.rp_pass ? 1u : 0u) | (((uint32_t)P_ca[0].loadOp & 3u) << 1) | (((uint32_t)P_ca[0].storeOp & 3u) << 3) | ((g_pdiag_ind ? 1u : 0u) << 5) | ((g_pdiag_idx ? 1u : 0u) << 6) | ((same_rt_tex ? 1u : 0u) << 7) | ((g_pdiag_prim & 0xffu) << 8) | (((uint32_t)S.color.blend_en & 0xffu) << 16) | ((g_pdiag_fb_copy ? 1u : 0u) << 24);
         void vk_pass_diag_set(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t);
         vk_pass_diag_set(g_pdiag_cnt, g_pdiag_inst, pflags, P_att[0].im ? P_att[0].im->off : 0, g_stn[1] > 0 ? g_stimg[1][0].off : 0);
         void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws, uint64_t vs, uint64_t fs, uint64_t cs);
@@ -607,7 +667,7 @@ void vk_end_pass(void) {
     }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
-    g_pdiag_cnt = g_pdiag_inst = g_pdiag_ind = g_pdiag_idx = g_pdiag_prim = 0;
+    g_pdiag_cnt = g_pdiag_inst = g_pdiag_ind = g_pdiag_idx = g_pdiag_prim = g_pdiag_fb_copy = 0;
     S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; g_order_pending = 0;
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture

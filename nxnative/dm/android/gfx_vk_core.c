@@ -2560,11 +2560,11 @@ static void *completion_main(void *a) {
                                 if (nm->fmt == PT_DISPATCH) {
                                     VKLOG("[vk]   ctx #%d: %.1f ms DISPATCH %ux%ux%u cs %016llx", ni, nms, nm->w, nm->h, nm->draws, (unsigned long long)nm->cs);
                                 } else {
-                                    VKLOG("[vk]   ctx #%d: %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx | cnt=%u inst=%u ind=%u idx=%u prim=%u rp=%u load=%u store=%u blend=%#x same_rt_tex=%u rt=%#llx tex0=%#llx",
+                                    VKLOG("[vk]   ctx #%d: %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx | cnt=%u inst=%u ind=%u idx=%u prim=%u rp=%u load=%u store=%u blend=%#x same_rt_tex=%u fb_copy=%u rt=%#llx tex0=%#llx",
                                           ni, nms, nm->w, nm->h, nm->fmt, nm->draws & 0xffffu, (unsigned long long)nm->vs, (unsigned long long)nm->fs,
                                           nm->d_count, nm->d_inst, (nm->d_flags >> 5) & 1u, (nm->d_flags >> 6) & 1u, (nm->d_flags >> 8) & 0xffu,
                                           nm->d_flags & 1u, (nm->d_flags >> 1) & 3u, (nm->d_flags >> 3) & 3u, (nm->d_flags >> 16) & 0xffu,
-                                          (nm->d_flags >> 7) & 1u, (unsigned long long)nm->rt_off, (unsigned long long)nm->tex_off);
+                                          (nm->d_flags >> 7) & 1u, (nm->d_flags >> 24) & 1u, (unsigned long long)nm->rt_off, (unsigned long long)nm->tex_off);
                                 }
                             }
                         }

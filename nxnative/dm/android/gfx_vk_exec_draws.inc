@@ -189,9 +189,15 @@ static int mali_break_color_feedback(int nst, int prim, int indexed, int var, in
     if (!pass_commit()) return -1;
     *cb_io = vk_cmd();
     if (!copy_view) return 0;
-    static int logged;
-    if (logged++ < 8) VKLOG("Mali feedback loop: copied %ux%u fmt %u (rt %#llx) to scratch for self-sampling draw (fs %016llx)",
-                            src->w, src->h, (unsigned)src->fmt, (unsigned long long)src->off, (unsigned long long)(S.sh[1] ? S.sh[1]->key : 0));
+    g_pdiag_fb_copy = 1;
+    { static struct { uint64_t fs; uint32_t w, h, fmt; } seen[24]; static int nseen;
+      uint64_t fs = S.sh[1] ? S.sh[1]->key : 0; int dup = 0;
+      for (int i = 0; i < nseen; i++) if (seen[i].fs == fs && seen[i].w == src->w && seen[i].h == src->h && seen[i].fmt == (uint32_t)src->fmt) { dup = 1; break; }
+      if (!dup && nseen < 24) {
+          seen[nseen++] = (typeof(seen[0])){fs, src->w, src->h, (uint32_t)src->fmt};
+          VKLOG("Mali feedback loop: copied %ux%u fmt %u (rt %#llx) to scratch for self-sampling draw (fs %016llx)",
+                src->w, src->h, (unsigned)src->fmt, (unsigned long long)src->off, (unsigned long long)fs);
+      } }
     g_fb_src_im = src; g_fb_dst_view = copy_view;
     for (int st = 0; st < nst; st++) if (S.sh[st] && !(st == 1 && f_rd)) {
         g_stn[st] = 0; g_coll_st = st;
@@ -392,6 +398,7 @@ static int prepare_draw(int prim, int indexed) {
             memcpy(dsl, g_pfast.dsl, sizeof dsl);
             nbind = g_pfast.nbind; memcpy(binds, g_pfast.binds, nbind);
             rd_flag = f_rd;
+            crumb_draw(S.sh[0]->key, f_rd ? 0 : (S.sh[1] ? S.sh[1]->key : 0), 0);
             g_vkst.ns_pipe += tick() - t0 - tdesc;
             goto have_pipeline;
         }
@@ -625,6 +632,11 @@ have_pipeline:
         }
         if (run_cnt) vkCmdBindVertexBuffers(cb, run_first, run_cnt, run_b, run_o);
     }
+    g_pdiag_nbind = (uint8_t)(nbind < 255 ? nbind : 255);
+    g_pdiag_def_slot = -1;
+    for (uint32_t i = 0; i < nbind; i++) if (binds[i] & 0x80u) { g_pdiag_def_slot = (int8_t)(binds[i] & 0x7fu); break; }
+    g_pdiag_vb0 = S.vbuf[0].address;
+    g_pdiag_vb0_sz = (uint32_t)S.vbuf[0].size;
     (void)indexed;
     return 1;
 }
