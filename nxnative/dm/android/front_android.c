@@ -367,6 +367,9 @@ static void graphics_diagnostics_start(void) {
         setenv("DM_VK_LOG_SPARSE", "1", 1);
         setenv("DM_VK_MEM_DIAG", "1", 1);
         setenv("DM_VK_PRESENT_EXTENTS", "1", 0);
+        setenv("DM_VK_PASS_TIMES", "1", 1);
+        setenv("DM_VK_PASS_SPIKE", "100", 0);
+        setenv("DM_VK_CRUMBS", "1", 1);
         // Frame dumps perform synchronous GPU readback. Keep them opt-in via
         // env.txt so ordinary timing captures do not stall a loading transition.
     } else if (m == 2) {
