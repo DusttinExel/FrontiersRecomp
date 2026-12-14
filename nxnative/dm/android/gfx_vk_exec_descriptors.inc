@@ -155,6 +155,14 @@ static int img_fmt_cls(uint8_t f) {
     }
     return 0;
 }
+static const vkimg_t *g_fb_src_im;
+static VkImageView g_fb_dst_view;
+static inline int fb_im_match(const vkimg_t *im) {
+    if (!g_fb_src_im || !im) return 0;
+    if (im == g_fb_src_im) return 1;
+    return im->pool == g_fb_src_im->pool && im->off == g_fb_src_im->off &&
+           im->w == g_fb_src_im->w && im->h == g_fb_src_im->h;
+}
 static uint64_t g_num_um, g_num_im;   // stage_set: the sampled bindings of the stage being built that got uint / int views (bit = binding index)
 static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImageInfo *ii, int storage, vkimg_t **im_out, int *pkind_out) {   // the view's view_num
     int tid = (int)(h & 0xfffff); const view_t *v = NULL; const tex_t *t = NULL;
@@ -177,6 +185,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     if (tid && g_var_now != 3 && !g_tracing && !logfs && tvc_ok) {
         vkimg_t *im = g_tvc[ck].im;
         ii->imageView = g_tvc[ck].v;
+        if (!storage && fb_im_match(im)) ii->imageView = g_fb_dst_view;
         if (im) {
             im->used = g_tex_frame; im->last_use = fence;
             if (im->packaged) im->pkg_used = g_tex_frame;
@@ -237,6 +246,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
             g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im;
             g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].unclamped = (uint8_t)u; g_tvc[ck].persist = (uint8_t)pk;
         }
+        if (!storage && ii->imageView && fb_im_match(im)) ii->imageView = g_fb_dst_view;
     }
     if (!ii->imageView) {
         // A registered non-cube image bound where a cube is required cannot
@@ -701,7 +711,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     // Check before descriptor memo hits: storage/unknown descriptors can write beyond tracked transfer ranges.
     if (g_vk_readback_ranges && !s->readback_safe) vk_readback_unknown();
     persist_sync();
-    int memo = st < 3 && !g_x_nosetmemo && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && !g_ubolog_key && g_td_off < 0 && set_memo_ok(s), verify = 0;
+    int memo = st < 3 && !g_fb_src_im && !g_x_nosetmemo && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && !g_ubolog_key && g_td_off < 0 && set_memo_ok(s), verify = 0;
     uint32_t vd[96]; uint64_t vum = 0, vim = 0; int hit_bk = 0, hit_way = 0;   // verify: what the memo gave
     if (memo && set_memo_get(st, s, dofs, &hit_bk, &hit_way)) { static unsigned nv; if (!g_x_setverify || ++nv % 64) { g_set_memo++; return g_smemo[st][hit_bk][hit_way].set; }
         verify = 1; memcpy(vd, dofs, sizeof *dofs * (size_t)s->ndyn); vum = g_num_um; vim = g_num_im; }
@@ -713,7 +723,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     VkDescriptorSet set = VK_NULL_HANDLE; struct { uint32_t b, o; int i; } dp[96]; int nd = 0; uint64_t tb0 = tick();
     VkWriteDescriptorSet w[96]; VkDescriptorBufferInfo bi[96]; VkDescriptorImageInfo ii[96 * 4]; VkBufferView bv[128]; uint32_t nw = 0, nii = 0, nbv = 0;
     int ncb = 0, nsb = 0; uint8_t mci[MEMO_CB], msi[MEMO_SB]; VkDescriptorBufferInfo mcd[MEMO_CB], msd[MEMO_SB];   // the dynamic/constant buffers, for the memo
-    int persist_ok = g_persist_desc && g_pset_safe && st < 3 && !indirect_c0 && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && g_td_off < 0;
+    int persist_ok = g_persist_desc && !g_fb_src_im && g_pset_safe && st < 3 && !indirect_c0 && !g_tracing && !g_var_now && !g_x_nosetc && !g_x_nodrvc && g_td_off < 0;
     int has_pkg = 0, has_drv0 = 0, drv0_bi = -1, used_pdrv = 0, nrefs = 0, nimgs = 0; uint64_t img_w0_mask = 0, img_stor_mask = 0;
     VkBuffer drv0_buf = VK_NULL_HANDLE;
     uint8_t mrkind[MEMO_REFS]; uint16_t mrslot[MEMO_REFS]; uint64_t mrval[MEMO_REFS], mrsseq[MEMO_REFS]; vkimg_t *mimgs[MEMO_REFS];

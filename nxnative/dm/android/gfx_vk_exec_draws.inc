@@ -106,6 +106,102 @@ static int order_feedback(int nst) {   // a stage of the draw samples one of the
     }
     return 0;
 }
+static int mali_fb_copy_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_MALI_FEEDBACK_COPY"); on = e ? atoi(e) : vk_is_mali(); }
+    return on;
+}
+static const vkimg_t *find_color_feedback(int nst) {
+    for (int st = 0; st < nst; st++) {
+        if (!S.sh[st]) continue;
+        int n = g_stn[st] > 32 ? 32 : g_stn[st];
+        for (int j = 0; j < n; j++) for (int a = 0; a < 8; a++) {
+            const vkimg_t *im = P_att[a].im;
+            if (im && im->img && im->fmt && im->w && im->h && im->pool == g_stimg[st][j].pool &&
+                g_stimg[st][j].off < im->off + im->size && im->off < g_stimg[st][j].off + g_stimg[st][j].size)
+                return im;
+        }
+    }
+    return NULL;
+}
+static VkImageView mali_fb_scratch_copy(const vkimg_t *src) {
+    static struct { uint32_t w, h, layers; VkFormat fmt; VkImage img; VkDeviceMemory mem; VkImageView view; } fb_cache[4];
+    static unsigned fb_next;
+    uint32_t w = src->w, h = src->h, layers = src->layers ? src->layers : 1;
+    VkFormat fmt = (VkFormat)src->fmt;
+    int hit = -1;
+    for (int i = 0; i < 4; i++) {
+        if (fb_cache[i].view && fb_cache[i].w == w && fb_cache[i].h == h && fb_cache[i].layers == layers && fb_cache[i].fmt == fmt) {
+            hit = i; break;
+        }
+    }
+    if (hit < 0) {
+        hit = (int)(fb_next++ & 3u);
+        if (fb_cache[hit].view) { vk_defer_free_view(fb_cache[hit].view); fb_cache[hit].view = VK_NULL_HANDLE; }
+        if (fb_cache[hit].img) { vk_defer_free_image(fb_cache[hit].img, fb_cache[hit].mem); fb_cache[hit].img = VK_NULL_HANDLE; fb_cache[hit].mem = VK_NULL_HANDLE; }
+        VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, layers,
+            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage img = VK_NULL_HANDLE;
+        if (vkCreateImage(V.dev, &ic, NULL, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
+        VkMemoryRequirements rq; vkGetImageMemoryRequirements(V.dev, img, &rq);
+        VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(V.dev, &ma, NULL, &mem) != VK_SUCCESS || vkBindImageMemory(V.dev, img, mem, 0) != VK_SUCCESS) {
+            vkDestroyImage(V.dev, img, NULL);
+            if (mem) vkFreeMemory(V.dev, mem, NULL);
+            return VK_NULL_HANDLE;
+        }
+        VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img,
+            layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, fmt,
+            {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(V.dev, &vc, NULL, &view) != VK_SUCCESS) {
+            vkDestroyImage(V.dev, img, NULL);
+            vkFreeMemory(V.dev, mem, NULL);
+            return VK_NULL_HANDLE;
+        }
+        VkCommandBuffer cb = vk_cmd();
+        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers}};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        fb_cache[hit].w = w; fb_cache[hit].h = h; fb_cache[hit].layers = layers; fb_cache[hit].fmt = fmt;
+        fb_cache[hit].img = img; fb_cache[hit].mem = mem; fb_cache[hit].view = view;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    VkImageCopy cp = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, fb_cache[hit].img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    vk_img_barrier_all(cb);
+    return fb_cache[hit].view;
+}
+static void try_fast_load(int prim, int indexed, int var);
+static int mali_break_color_feedback(int nst, int prim, int indexed, int var, int f_rd,
+        VkDescriptorSet sets[5], uint32_t dofs[5][96], uint64_t um[3], uint64_t im_mask[3], VkCommandBuffer *cb_io) {
+    if (!mali_fb_copy_on() || S.pass_open != 1) return 0;
+    const vkimg_t *src = find_color_feedback(nst);
+    if (!src) return 0;
+    vk_end_pass(); vk_img_barrier_all(vk_cmd());
+    VkImageView copy_view = mali_fb_scratch_copy(src);
+    if (!begin_pass()) return -1;
+    try_fast_load(prim, indexed, var);
+    if (!pass_commit()) return -1;
+    *cb_io = vk_cmd();
+    if (!copy_view) return 0;
+    static int logged;
+    if (logged++ < 8) VKLOG("Mali feedback loop: copied %ux%u fmt %u (rt %#llx) to scratch for self-sampling draw (fs %016llx)",
+                            src->w, src->h, (unsigned)src->fmt, (unsigned long long)src->off, (unsigned long long)(S.sh[1] ? S.sh[1]->key : 0));
+    g_fb_src_im = src; g_fb_dst_view = copy_view;
+    for (int st = 0; st < nst; st++) if (S.sh[st] && !(st == 1 && f_rd)) {
+        g_stn[st] = 0; g_coll_st = st;
+        sets[S.sh[st]->set] = stage_set(st, S.sh[st], dofs[S.sh[st]->set], NULL);
+        um[st] = g_num_um; im_mask[st] = g_num_im;
+        g_coll_st = -1;
+    }
+    g_fb_src_im = NULL; g_fb_dst_view = VK_NULL_HANDLE;
+    return 1;
+}
 // DM_VK_TEXBIND=<shader key>[,<key>...]: once per matching pipeline, every texture the draw has bound, with the memory it lives in. vk_tex_by_id answers
 // whether a texture is registered and fills the descriptor; the image itself is not made here (making one would upload it): the pool and offset in the
 // descriptor are what DM_VK_TEXDUMP=<pool>+<off> takes to write the texture's content out.
@@ -288,6 +384,7 @@ static int prepare_draw(int prim, int indexed) {
             g_coll_st = -1;
         }
         have_sets = 1;
+        if (mali_break_color_feedback(2, prim, indexed, var, f_rd, sets, dofs, fast_um, fast_im, &cb) < 0) { g_vkst.skip_rt++; return 0; }
         uint64_t tdesc = tick() - t1d; g_vkst.ns_desc += tdesc; if (g_prof_on) g_prof_ns[5] += tdesc;
         if (fast_um[0] == g_pfast.um[0] && fast_um[1] == g_pfast.um[1] && fast_im[0] == g_pfast.im[0] && fast_im[1] == g_pfast.im[1]) {
             g_pass_wmem |= shader_wmem(S.sh[0]) | shader_wmem(f_rd ? NULL : S.sh[1]);
@@ -406,6 +503,7 @@ static int prepare_draw(int prim, int indexed) {
             } else g_order_kept++;
         }
         g_pass_wmem |= shader_wmem(S.sh[0]) | shader_wmem(k.raster_discard ? NULL : S.sh[1]) | shader_wmem(S.sh[2]);
+        if (mali_break_color_feedback(3, prim, indexed, var, k.raster_discard, sets, dofs, k.um, k.im, &cb) < 0) { g_vkst.skip_rt++; return 0; }
         uint64_t tdesc = tick() - t1d; g_vkst.ns_desc += tdesc; if (g_prof_on) g_prof_ns[5] += tdesc;
         tdesc = 0; // stage_set time already accounted above
         crumb_draw(k.key[0], k.key[1], k.key[2]);
@@ -428,6 +526,7 @@ static int prepare_draw(int prim, int indexed) {
             } else g_order_kept++;
         }
         g_pass_wmem |= shader_wmem(S.sh[0]) | shader_wmem(k.raster_discard ? NULL : S.sh[1]) | shader_wmem(S.sh[2]);
+        if (mali_break_color_feedback(3, prim, indexed, var, k.raster_discard, sets, dofs, k.um, k.im, &cb) < 0) { g_vkst.skip_rt++; return 0; }
         uint64_t tdesc = tick() - t1d; g_vkst.ns_desc += tdesc; if (g_prof_on) g_prof_ns[5] += tdesc;
         if (g_tracing) {
             VKLOG("  pipeline: topology %u restart %u discard %u cull %u front %u mode %u clamp %u bias %u; depth test %u write %u func %u stencil %u; attributes %u bindings %u; colour %u (format %u) samples %u a2c %u; blend enable %#x logic %u/%u; fragment depth variant %u (depth written by a shader at present %llu, now %llu)",
