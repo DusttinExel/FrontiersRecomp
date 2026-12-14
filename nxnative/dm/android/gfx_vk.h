@@ -109,6 +109,7 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 // ---- formats and textures (gfx_vk_tex.c) ----
 // dec: a BC format the device lacks, decoded on the CPU (gfx_vk_tex.c bc_decode) into vk, dbpp bytes a texel; bw, bh and bpb stay the guest's blocks
 typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp; } vkfmt_t;
+static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
 enum { VK_BC_STRIP_ROWS = 32 };
@@ -151,6 +152,7 @@ struct vkimg {
                                     // draw into in its place (gfx_vk_tex.c vk_tex_view_as), copied into it at each pass's end (gfx_vk_exec.c bc_draw_back)
     vkimg_t *bc_of;                 // such a stand-in: the block-compressed image it is drawn for
     uint32_t bc_lv, bc_ly, bc_nly;  // and the level and the layers (depth slices) of its last attachment view
+    tex_t *bc_tex; int bc_seeded;   // and, for an image of a BC format the device lacks, its texture until vk_bc_seed reads the blocks from guest memory, and whether it ran
     int bc_tried;                   // a block-compressed image: a stand-in was tried for it (one attempt: one log line, no image made at every pass)
     uint64_t pool; int64_t off, size; int flags;   // its storage (pool, offset, layout size) and NVN texture flags: images over the same memory find each other
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
@@ -192,6 +194,7 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im);   // first use: transition
 void vk_tex_pad_layout_changed(void);                 // bump generation so cached button prompt atlases re-upload live
 const uint8_t *vk_btnimg_copy_b2t(vkimg_t *im, const uint8_t *src, size_t row_stride, uint32_t w, uint32_t h,
                                   uint32_t mip, int32_t ox, int32_t oy, size_t *out_pitch, size_t *out_bytes);
+int vk_bc_seed(VkCommandBuffer cb, vkimg_t *d);   // a stand-in of a BC image the device lacks: every level and layer from guest memory; 0 when not recorded, -1 when scratch memory ran out
 
 // ---- shaders (gfx_vk_shader.c) ----
 enum { RK_SUPPORT, RK_CBUF, RK_C1, RK_DRV, RK_SBUF, RK_UBO_PTR, RK_SBUF_UBO, RK_TEX, RK_TBUF, RK_IMG, RK_IMG_TBUF, RK_TEX_C2A, RK_TEX_UBO, RK_TBUF_UBO, RK_IMG_UBO, RK_TEXD, RK_SAMPD, RK_UNKNOWN = 255 };
