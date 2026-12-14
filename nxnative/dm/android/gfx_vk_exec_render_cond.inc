@@ -41,7 +41,7 @@ static void render_cond(const p_render_cond *rc) {
 }
 
 static void exec_begin(int continuing) {   // internal segments retain the current logical NVN and conditional state
-    static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); compute_warm_start(); }
+    static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); cskip_load(); compute_warm_start(); }
     if (!continuing) { g_rc_npend = 0; g_rc_skip = 0; }
     { void vk_tex_release_drain(void); vk_tex_release_drain(); }   // Finalized textures' CPU-written marks that no queued job needs any more (gfx_vk_tex.c)
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; g_dyn_dirty = DYN_ALL; g_pipe_gen++; g_pfast.pipe = VK_NULL_HANDLE; x_read(); persist_sync();
