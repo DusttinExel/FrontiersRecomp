@@ -2490,39 +2490,54 @@ static void *completion_main(void *a) {
         if (g_tsq && c->slot >= 0) { uint64_t t[2]; if (vkGetQueryPoolResults(V.dev, g_tsq, 2 * (uint32_t)c->slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             tend = t[1];
             if (t[1] > t[0]) { uint64_t ns = (uint64_t)((double)(t[1] - t[0]) * V.props.limits.timestampPeriod); sub_ns = ns; g_gpu_ns += ns;
-                if (ns >= 1000000000ull) { extern void vk_hang_report(double, uint64_t); vk_hang_report((double)ns / 1e6, c->frame); }
+                if (ns >= 1000000000ull) {
+                    extern void vk_hang_report(double, uint64_t); vk_hang_report((double)ns / 1e6, c->frame);
+                    static int hang_crumb_reports;
+                    if (hang_crumb_reports++ < 6) { extern void vk_crumbs_report(void); vk_crumbs_report(); }
+                }
                 gpu_frame_add(c->frame, ns); } } }
         if (g_pq && pass_times_on() && c->slot >= 0) {   // this submission's passes
             int np = c->npass; uint64_t t[PASSQ * 2];
             if (c->frame != g_sf_frame) { pass_spike_flush(); g_sf_frame = c->frame; }
-            if (np && c->pmeta && vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-                for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) { pass_spike_add((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6, &c->pmeta[i]); int f = (int)c->pmeta[i].fidx; g_pacc[f] += (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6; g_pcnt[f]++; g_plast[f] = c->pmeta[i]; if (f + 1 > g_pmax) g_pmax = f + 1; }
+            if (np && c->pmeta) {
+                VkResult pqr = vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT);
+                if (pqr == VK_SUCCESS)
+                    for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) { pass_spike_add((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6, &c->pmeta[i]); int f = (int)c->pmeta[i].fidx; g_pacc[f] += (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6; g_pcnt[f]++; g_plast[f] = c->pmeta[i]; if (f + 1 > g_pmax) g_pmax = f + 1; }
                 static int hang_pass_reports;
                 if (sub_ns >= 500000000ull && hang_pass_reports++ < 6) {
-                    VKLOG("[vk] GPU hang submission %.1f ms (frame %llu, %d passes/dispatches):", (double)sub_ns / 1e6, (unsigned long long)c->frame, np);
-                    int sel[12], nsel = 0, used[PASSQ] = {0};
-                    for (int k = 0; k < 8; k++) {
-                        int best = -1; double best_ms = -1.0;
-                        for (int i = 0; i < np; i++) {
-                            if (used[i] || t[2 * i + 1] <= t[2 * i]) continue;
-                            double ms = (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6;
-                            if (ms > best_ms) { best_ms = ms; best = i; }
+                    int partial = 0;
+                    if (pqr != VK_SUCCESS) {
+                        partial = 1;
+                        memset(t, 0, sizeof(uint64_t) * (size_t)np * 2);
+                        pqr = vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_PARTIAL_BIT);
+                    }
+                    if (pqr == VK_SUCCESS || pqr == VK_NOT_READY) {
+                        VKLOG("[vk] GPU hang submission %.1f ms (frame %llu, %d passes/dispatches%s):", (double)sub_ns / 1e6, (unsigned long long)c->frame, np, partial ? ", partial" : "");
+                        int sel[12], nsel = 0, used[PASSQ] = {0};
+                        for (int k = 0; k < 8; k++) {
+                            int best = -1; double best_ms = -1.0;
+                            for (int i = 0; i < np; i++) {
+                                if (used[i] || t[2 * i + 1] <= t[2 * i]) continue;
+                                double ms = (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6;
+                                if (ms > best_ms) { best_ms = ms; best = i; }
+                            }
+                            if (best < 0) break;
+                            used[best] = 1; sel[nsel++] = best;
                         }
-                        if (best < 0) break;
-                        used[best] = 1; sel[nsel++] = best;
+                        if (np > 0 && !used[np - 1] && nsel < 12) { used[np - 1] = 1; sel[nsel++] = np - 1; }
+                        for (int i = 0, inc = 0; i < np && inc < 2 && nsel < 12; i++) {
+                            if (!used[i] && t[2 * i + 1] == 0) { used[i] = 1; sel[nsel++] = i; inc++; }
+                        }
+                        for (int k = 0; k < nsel; k++) {
+                            int idx = sel[k];
+                            double ms = (t[2 * idx + 1] > t[2 * idx]) ? (double)(t[2 * idx + 1] - t[2 * idx]) * V.props.limits.timestampPeriod / 1e6 : -1.0;
+                            const pass_meta *m = &c->pmeta[idx];
+                            if (m->fmt == PT_DISPATCH) VKLOG("[vk]   pass #%d (fidx %u): %.1f ms DISPATCH %ux%ux%u cs %016llx", idx, m->fidx, ms, m->w, m->h, m->draws, (unsigned long long)m->cs);
+                            else VKLOG("[vk]   pass #%d (fidx %u): %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx", idx, m->fidx, ms, m->w, m->h, m->fmt, m->draws & 0xffffu, (unsigned long long)m->vs, (unsigned long long)m->fs);
+                        }
+                    } else {
+                        VKLOG("[vk] GPU hang submission %.1f ms (frame %llu, %d passes/dispatches): query error %d", (double)sub_ns / 1e6, (unsigned long long)c->frame, np, pqr);
                     }
-                    if (np > 0 && !used[np - 1] && nsel < 12) { used[np - 1] = 1; sel[nsel++] = np - 1; }
-                    for (int i = 0, inc = 0; i < np && inc < 2 && nsel < 12; i++) {
-                        if (!used[i] && t[2 * i + 1] == 0) { used[i] = 1; sel[nsel++] = i; inc++; }
-                    }
-                    for (int k = 0; k < nsel; k++) {
-                        int idx = sel[k];
-                        double ms = (t[2 * idx + 1] > t[2 * idx]) ? (double)(t[2 * idx + 1] - t[2 * idx]) * V.props.limits.timestampPeriod / 1e6 : -1.0;
-                        const pass_meta *m = &c->pmeta[idx];
-                        if (m->fmt == PT_DISPATCH) VKLOG("[vk]   pass #%d (fidx %u): %.1f ms DISPATCH %ux%ux%u cs %016llx", idx, m->fidx, ms, m->w, m->h, m->draws, (unsigned long long)m->cs);
-                        else VKLOG("[vk]   pass #%d (fidx %u): %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx", idx, m->fidx, ms, m->w, m->h, m->fmt, m->draws & 0xffffu, (unsigned long long)m->vs, (unsigned long long)m->fs);
-                    }
-                    if (sub_ns >= 1000000000ull) { extern void vk_crumbs_report(void); vk_crumbs_report(); }
                 }
             }
         }
