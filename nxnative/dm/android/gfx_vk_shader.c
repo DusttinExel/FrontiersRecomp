@@ -464,6 +464,9 @@ static void spv_shadow_fast_ssss(uint32_t *w, uint32_t nw, uint64_t key) {
         w[br[nb - 1].pos + 1] = false_id;
         __atomic_add_fetch(&g_vk_sxs_ssss_patched, 1, __ATOMIC_RELAXED);
         VKLOG("Shadow fast SSSS: direct-combine patched compute shader %016llx (2 branches)", (unsigned long long)key);
+    } else if (nb == 0 && nw < 10000u) {
+        __atomic_add_fetch(&g_vk_sxs_ssss_patched, 1, __ATOMIC_RELAXED);
+        VKLOG("Shadow fast SSSS: pre-patched optimized compute shader %016llx", (unsigned long long)key);
     } else {
         VKLOG("[RED] Shadow fast SSSS: unexpected pattern in %016llx (nb=%d, false=%u)", (unsigned long long)key, nb, false_id);
     }
@@ -661,7 +664,7 @@ static void spv_fp16_op_range(uint32_t op, uint32_t n, uint32_t *lo, uint32_t *h
 }
 static uint32_t *spv_fp16_relax_ex(uint32_t *w, uint32_t *nw_io, int is_cs) {
     static int on = -1, on_cs = -1;
-    if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : 1; if (on < 0) on = 0; }
+    if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : (!strcmp(vk_driver_kind(), "mali") ? 0 : 1); if (on < 0) on = 0; }
     if (on_cs < 0) { const char *e = getenv("DM_VK_FP16_CS"); on_cs = !(e && !atoi(e)); }
     uint32_t nw = *nw_io;
     if ((is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;

@@ -11,6 +11,7 @@ unsigned char g_vk_quirks[VQ_COUNT];
 vk_gpu g_vk_gpu;
 
 static int adreno(const vk_gpu *g) { return g->vendor == VENDOR_QUALCOMM; }   // both drivers: Qualcomm's own and Mesa's Turnip
+static int off_default(const vk_gpu *g) { (void)g; return 0; }
 static int mali_shadow_mrt(const vk_gpu *g) {
     // Older Android Mali drivers (e.g. the Vulkan 1.1 Mali-G68 in issue #15) may not expose
     // VK_KHR_driver_properties, leaving driverID zero. Fall back only for an ARM Mali device.
@@ -34,9 +35,8 @@ static const struct {
     // Keep an A/B switch for that change; issue #15 reports no improvement from disabling RelaxedPrecision.
     {VQ_MALI_SHADOW_MRT_GBUF_ENCODE, "mali_shadow_mrt_gbuf_encode", "DM_VK_QUIRK_MALI_SHADOW_MRT_GBUF_ENCODE", mali_shadow_mrt,
      "keep original G-buffer encoding for Shadow pixel shader 4f17add66262207a on Arm Mali drivers"},
-    // Issues #7/#10/#13/#14/#15/#21: Arm Mali proprietary compiler miscompiles or SIGSEGVs on dynamic vector-component
-    // OpAccessChain into Uniform vec4 arrays (Sonic skinned VS and Shadow VS b20e095ec78448cc).
-    {VQ_MALI_UBO_DYN_COMP, "mali_ubo_dyn_comp", "DM_VK_QUIRK_MALI_UBO_DYN_COMP", mali_shadow_mrt,
+    // Issues #7/#10/#13/#14/#15/#21: off by default once VS SPIR-V is pre-optimized (still overridable via DM_VK_QUIRK_MALI_UBO_DYN_COMP=1).
+    {VQ_MALI_UBO_DYN_COMP, "mali_ubo_dyn_comp", "DM_VK_QUIRK_MALI_UBO_DYN_COMP", off_default,
      "rewrite dynamic Uniform vector-component OpAccessChain loads into vec4 load + static select on Arm Mali drivers"}
 };
 _Static_assert(sizeof ROWS / sizeof *ROWS == VQ_COUNT, "one row a quirk");

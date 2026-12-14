@@ -994,17 +994,18 @@ static int zc_uncached(void) {
 // DM_VK_ZEROCOPY_MAX_MB=<n>: pools bigger than n MB are copied, not zero-copy, and kept whole (a copied pool takes no hardware buffer, so no chunks). The Legion Y700
 // 2023's gralloc aborts the process (no error returned) allocating a hardware buffer for Unicorn Overlord's 860 MB pool, while its pools up to 250 MB are fine
 static int zc_over(uint64_t size) { static uint64_t m = 1; if (m == 1) { const char *e = getenv("DM_VK_ZEROCOPY_MAX_MB"); m = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0; } return m && size > m; }
+int dm_program_index(void);
 static int zc_off(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("DM_VK_NO_ZEROCOPY");
         if (e) v = *e ? (atoi(e) != 0) : 1;
-        else v = 0;
+        else v = (!strcmp(vk_driver_kind(), "mali") && dm_program_index() == 1);
         if (v) VKLOG("zero-copy disabled (%s): using copied pools with explicit cache sync",
-                     e ? "DM_VK_NO_ZEROCOPY" : vk_driver_kind());
+                     e ? "DM_VK_NO_ZEROCOPY" : "mali sonic");
     }
     return v || atomic_load(&g_zc_broken);
-}   // DM_VK_NO_ZEROCOPY or EACCES mmap: every pool copied
+}   // DM_VK_NO_ZEROCOPY, Mali Sonic, or EACCES mmap: every pool copied
 static int zc_low_ram(void) {
     static int v = -1;
     if (v < 0) {
