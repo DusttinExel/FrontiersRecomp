@@ -575,6 +575,7 @@ static void dispatch(const p_dispatch *d) {
     VkBuffer src[3]; VkBufferCopy spans[3]; int nspans = 0;
     if (d->ind && !(nspans = dispatch_indirect_spans(d->ind, src, spans))) { VKRED_ONCE(61, "indirect dispatch arguments are not a valid aligned memory pool range: %#llx", (unsigned long long)d->ind); return; }
     g_vkst.dispatches++;
+    vk_hang_note(g_tex_frame, cs->key, 0, 0, 0, 1);
     vk_end_pass_land();
     VkCommandBuffer cb = vk_cmd();
     // the group counts before the descriptors: the driver segment stage_set builds carries them at c0 + 0x200 (drv_segment), as nvn_mtl.m's does. Set after it, every

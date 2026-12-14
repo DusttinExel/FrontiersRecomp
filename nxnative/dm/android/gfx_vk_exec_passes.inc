@@ -386,6 +386,34 @@ void vk_crumbs_report(void) {
         shown++; VKLOG("[crumbs] then submission %u pass %d:", c->sub, c->pass);
         for (int k = 0; k < c->n; k++) VKLOG("[crumbs]   shaders %016llx %016llx %016llx", (unsigned long long)c->k[k][0], (unsigned long long)c->k[k][1], (unsigned long long)c->k[k][2]); }
 }
+typedef struct { uint64_t frame, k0, k1; uint32_t w, h, cnt; uint8_t is_cs; } hang_entry_t;
+static hang_entry_t g_hang_ring[16];
+static _Atomic uint32_t g_hang_idx;
+static void vk_hang_note(uint64_t frame, uint64_t k0, uint64_t k1, uint32_t w, uint32_t h, uint8_t is_cs) {
+    uint32_t idx = atomic_load_explicit(&g_hang_idx, memory_order_relaxed);
+    hang_entry_t *cur = &g_hang_ring[idx & 15u];
+    if (cur->cnt && cur->is_cs == is_cs && cur->k0 == k0 && cur->k1 == k1 && cur->w == w && cur->h == h) {
+        cur->cnt++;
+        cur->frame = frame;
+        return;
+    }
+    uint32_t next = idx + 1u;
+    g_hang_ring[next & 15u] = (hang_entry_t){frame, k0, k1, w, h, 1u, is_cs};
+    atomic_store_explicit(&g_hang_idx, next, memory_order_release);
+}
+void vk_hang_report(double gpu_ms, uint64_t frame) {
+    static int reports;
+    if (reports++ >= 5) return;
+    uint32_t top = atomic_load_explicit(&g_hang_idx, memory_order_acquire);
+    VKLOG("[vk] GPU hang/spike %.1f ms (frame %llu) - recent shaders:", gpu_ms, (unsigned long long)frame);
+    for (uint32_t off = 0; off < 12; off++) {
+        uint32_t idx = top - off;
+        hang_entry_t e = g_hang_ring[idx & 15u];
+        if (!e.cnt) break;
+        if (e.is_cs) VKLOG("[vk]   #%u f%llu CS %016llx x%u", off, (unsigned long long)e.frame, (unsigned long long)e.k0, e.cnt);
+        else VKLOG("[vk]   #%u f%llu VS %016llx FS %016llx %ux%u x%u", off, (unsigned long long)e.frame, (unsigned long long)e.k0, (unsigned long long)e.k1, e.w, e.h, e.cnt);
+    }
+}
 void vk_prof_end(void) {
     if (!g_prof_on || !g_prof_t0) return;
     extern uint64_t g_pkg_ns, g_pkg_n; uint64_t tot = tick() - g_prof_t0; g_prof_t0 = 0;
