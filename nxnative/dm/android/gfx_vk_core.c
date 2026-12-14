@@ -1491,16 +1491,31 @@ static VkCommandBuffer g_slot_main_cb(void) { return g_slot[g_cur].main; }
 // DM_VK_PASS_TIMES=1: a timestamp before and after every render pass (the replay's per-frame line then lists the passes that cost the most GPU time)
 enum { PASSQ = 512 };   // passes (and dispatches) timed per submission
 static VkQueryPool g_pq; static int g_pq_on = -1;
-typedef struct { uint32_t w, h, fmt, draws, fidx; uint64_t vs, fs, cs; } pass_meta;   // shader keys are diagnostic-only; a render pass reports its last bound shaders
+typedef struct { uint32_t w, h, fmt, draws, fidx; uint64_t vs, fs, cs; uint32_t d_count, d_inst, d_flags; uint64_t rt_off, tex_off; } pass_meta;   // shader keys are diagnostic-only; a render pass reports its last bound shaders
 enum { FPASSQ = 512 }; static int g_fpass;   // passes of the frame so far
 void vk_pass_frame(void) { g_fpass = 0; }   // a present: the next pass is the frame's first
 static pass_meta g_pmeta[NSLOT][PASSQ]; static int g_npass[NSLOT];
+static struct { uint32_t d_count, d_inst, d_flags; uint64_t rt_off, tex_off; } g_pdiag_pending;
+void vk_pass_diag_set(uint32_t d_count, uint32_t d_inst, uint32_t d_flags, uint64_t rt_off, uint64_t tex_off) {
+    g_pdiag_pending.d_count = d_count; g_pdiag_pending.d_inst = d_inst; g_pdiag_pending.d_flags = d_flags;
+    g_pdiag_pending.rt_off = rt_off; g_pdiag_pending.tex_off = tex_off;
+}
 static double g_pacc[FPASSQ]; static uint32_t g_pcnt[FPASSQ]; static pass_meta g_plast[FPASSQ]; static int g_pmax;   // by the pass's place in its frame (the completion thread adds)
 static int pass_times_on(void) { if (g_pq_on < 0) { const char *e = getenv("DM_VK_PASS_TIMES"); g_pq_on = e && atoi(e); } return g_pq_on && g_pq; }
 void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws, uint64_t vs, uint64_t fs, uint64_t cs) {
     if (!pass_times_on() || g_cur < 0) return; int *n = &g_npass[g_cur]; if (*n >= PASSQ) return;
     vkCmdWriteTimestamp(g_slot_main_cb(), end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pq, (uint32_t)(g_cur * PASSQ * 2 + *n * 2 + end));
-    if (end) { g_pmeta[g_cur][*n] = (pass_meta){.w=w, .h=h, .fmt=fmt, .draws=draws, .fidx=(uint32_t)(g_fpass < FPASSQ - 1 ? g_fpass : FPASSQ - 1), .vs=vs, .fs=fs, .cs=cs}; (*n)++; g_fpass++; }
+    if (end) {
+        g_pmeta[g_cur][*n] = (pass_meta){
+            .w=w, .h=h, .fmt=fmt, .draws=draws,
+            .fidx=(uint32_t)(g_fpass < FPASSQ - 1 ? g_fpass : FPASSQ - 1),
+            .vs=vs, .fs=fs, .cs=cs,
+            .d_count=g_pdiag_pending.d_count, .d_inst=g_pdiag_pending.d_inst,
+            .d_flags=g_pdiag_pending.d_flags, .rt_off=g_pdiag_pending.rt_off, .tex_off=g_pdiag_pending.tex_off
+        };
+        memset(&g_pdiag_pending, 0, sizeof g_pdiag_pending);
+        (*n)++; g_fpass++;
+    }
 }
 void vk_pass_report(void) {   // the most expensive passes since the last report, then the counters start again
     if (!pass_times_on()) return;
@@ -2534,6 +2549,24 @@ static void *completion_main(void *a) {
                             const pass_meta *m = &c->pmeta[idx];
                             if (m->fmt == PT_DISPATCH) VKLOG("[vk]   pass #%d (fidx %u): %.1f ms DISPATCH %ux%ux%u cs %016llx", idx, m->fidx, ms, m->w, m->h, m->draws, (unsigned long long)m->cs);
                             else VKLOG("[vk]   pass #%d (fidx %u): %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx", idx, m->fidx, ms, m->w, m->h, m->fmt, m->draws & 0xffffu, (unsigned long long)m->vs, (unsigned long long)m->fs);
+                        }
+                        if (nsel > 0) {
+                            int top0 = sel[0];
+                            int lo = top0 - 2 >= 0 ? top0 - 2 : 0;
+                            int hi = top0 + 1 < np ? top0 + 1 : np - 1;
+                            for (int ni = lo; ni <= hi; ni++) {
+                                double nms = (t[2 * ni + 1] > t[2 * ni]) ? (double)(t[2 * ni + 1] - t[2 * ni]) * V.props.limits.timestampPeriod / 1e6 : -1.0;
+                                const pass_meta *nm = &c->pmeta[ni];
+                                if (nm->fmt == PT_DISPATCH) {
+                                    VKLOG("[vk]   ctx #%d: %.1f ms DISPATCH %ux%ux%u cs %016llx", ni, nms, nm->w, nm->h, nm->draws, (unsigned long long)nm->cs);
+                                } else {
+                                    VKLOG("[vk]   ctx #%d: %.1f ms %ux%u fmt %u draws %u vs %016llx fs %016llx | cnt=%u inst=%u ind=%u idx=%u prim=%u rp=%u load=%u store=%u blend=%#x same_rt_tex=%u rt=%#llx tex0=%#llx",
+                                          ni, nms, nm->w, nm->h, nm->fmt, nm->draws & 0xffffu, (unsigned long long)nm->vs, (unsigned long long)nm->fs,
+                                          nm->d_count, nm->d_inst, (nm->d_flags >> 5) & 1u, (nm->d_flags >> 6) & 1u, (nm->d_flags >> 8) & 0xffu,
+                                          nm->d_flags & 1u, (nm->d_flags >> 1) & 3u, (nm->d_flags >> 3) & 3u, (nm->d_flags >> 16) & 0xffu,
+                                          (nm->d_flags >> 7) & 1u, (unsigned long long)nm->rt_off, (unsigned long long)nm->tex_off);
+                                }
+                            }
                         }
                     } else {
                         VKLOG("[vk] GPU hang submission %.1f ms (frame %llu, %d passes/dispatches): query error %d", (double)sub_ns / 1e6, (unsigned long long)c->frame, np, pqr);
