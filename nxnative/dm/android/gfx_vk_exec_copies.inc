@@ -66,9 +66,11 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
         size_t slice = btn_ov ? ov_bytes : (S.image_stride > 0 ? (size_t)S.image_stride : pitch * ((h + 3) / 4));
         size_t out = (size_t)w * h * f->dbpp;
         if (im->bc_half) {
-            if (r.imageSubresource.mipLevel == 0) {
-                uint32_t ox = (uint32_t)r.imageOffset.x >> 1, oy = (uint32_t)r.imageOffset.y >> 1;
-                uint32_t dw = w > 1 ? w >> 1 : 1, dh = h > 1 ? h >> 1 : 1;
+            uint32_t sh = im->bc_half;
+            if (r.imageSubresource.mipLevel < sh) {
+                uint32_t dsh = sh - r.imageSubresource.mipLevel;
+                uint32_t ox = (uint32_t)r.imageOffset.x >> dsh, oy = (uint32_t)r.imageOffset.y >> dsh;
+                uint32_t dw = w > (1u << dsh) ? (w >> dsh) : 1, dh = h > (1u << dsh) ? (h >> dsh) : 1;
                 // Clipping changes the Vulkan copy extent only. Keep the decoded row and layer pitches.
                 uint32_t row_pixels = dw, layer_rows = dh;
                 if (ox >= im->w || oy >= im->h) return;
@@ -77,19 +79,32 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
                 size_t dout = (size_t)row_pixels * layer_rows * f->dbpp;
                 uint8_t *tmp = malloc((size_t)w * (h < VK_BC_STRIP_ROWS ? h : VK_BC_STRIP_ROWS) * f->dbpp);
                 if (!tmp) return;
+                uint8_t *half_buf = NULL;
+                uint32_t half_w = w > 1 ? w >> 1 : 1, half_h = h > 1 ? h >> 1 : 1;
+                if (dsh >= 2) {
+                    half_buf = malloc((size_t)half_w * half_h * f->dbpp);
+                    if (!half_buf) { free(tmp); return; }
+                }
                 VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(dout * nz, 16, &sb, &so);
                 for (uint32_t z = 0; z < nz; z++) {
-                    vk_bc_decode_half(f, bc_src + z * slice, pitch, w, h, tmp, p + z * dout);
+                    if (dsh >= 2) {
+                        vk_bc_decode_half(f, bc_src + z * slice, pitch, w, h, tmp, half_buf);
+                        vk_bc_downsample_2x(f, half_buf, half_w, half_h, p + z * dout);
+                    } else {
+                        vk_bc_decode_half(f, bc_src + z * slice, pitch, w, h, tmp, p + z * dout);
+                    }
                 }
+                free(half_buf);
                 free(tmp);
+                r.imageSubresource.mipLevel = 0;
                 b = sb; r.bufferOffset = so;
                 r.bufferRowLength = dw == row_pixels ? 0 : row_pixels;
                 r.bufferImageHeight = dh == layer_rows ? 0 : layer_rows;
                 r.imageOffset.x = (int32_t)ox; r.imageOffset.y = (int32_t)oy;
                 r.imageExtent.width = dw; r.imageExtent.height = dh;
             } else {
-                if (im->orig_levels <= 1 || r.imageSubresource.mipLevel - 1 >= im->levels) return;
-                r.imageSubresource.mipLevel -= 1;
+                if (im->orig_levels <= sh || r.imageSubresource.mipLevel - sh >= im->levels) return;
+                r.imageSubresource.mipLevel -= sh;
                 uint32_t mw = im->w >> r.imageSubresource.mipLevel; if (!mw) mw = 1;
                 uint32_t mh = im->h >> r.imageSubresource.mipLevel; if (!mh) mh = 1;
                 if (r.imageOffset.x < 0 || r.imageOffset.y < 0 || (uint32_t)r.imageOffset.x >= mw || (uint32_t)r.imageOffset.y >= mh) return;
@@ -243,21 +258,27 @@ static void copy_t2t(const p_copy_t2t *c) {
     VkImageSubresourceLayers ss = sub_of(s, &c->sv, c->has_sv, c->sr.zoffset), ds = sub_of(d, &c->dv, c->has_dv, c->dr.zoffset);
     p_copy_t2t k = *c; c = &k; d->gpu_w = 1;
     if (s->bc_half) {
-        if (ss.mipLevel == 0) {
-            k.sr.xoffset >>= 1; k.sr.yoffset >>= 1;
-            k.sr.width = k.sr.width > 1 ? k.sr.width >> 1 : 1;
-            k.sr.height = k.sr.height > 1 ? k.sr.height >> 1 : 1;
-        } else if (s->orig_levels > 1 && ss.mipLevel - 1 < s->levels) {
-            ss.mipLevel -= 1;
+        uint32_t sh = s->bc_half;
+        if (ss.mipLevel < sh) {
+            uint32_t dsh = sh - ss.mipLevel;
+            k.sr.xoffset >>= dsh; k.sr.yoffset >>= dsh;
+            k.sr.width = k.sr.width > (int32_t)(1u << dsh) ? k.sr.width >> dsh : 1;
+            k.sr.height = k.sr.height > (int32_t)(1u << dsh) ? k.sr.height >> dsh : 1;
+            ss.mipLevel = 0;
+        } else if (s->orig_levels > sh && ss.mipLevel - sh < s->levels) {
+            ss.mipLevel -= sh;
         } else return;
     }
     if (d->bc_half) {
-        if (ds.mipLevel == 0) {
-            k.dr.xoffset >>= 1; k.dr.yoffset >>= 1;
-            k.dr.width = k.dr.width > 1 ? k.dr.width >> 1 : 1;
-            k.dr.height = k.dr.height > 1 ? k.dr.height >> 1 : 1;
-        } else if (d->orig_levels > 1 && ds.mipLevel - 1 < d->levels) {
-            ds.mipLevel -= 1;
+        uint32_t sh = d->bc_half;
+        if (ds.mipLevel < sh) {
+            uint32_t dsh = sh - ds.mipLevel;
+            k.dr.xoffset >>= dsh; k.dr.yoffset >>= dsh;
+            k.dr.width = k.dr.width > (int32_t)(1u << dsh) ? k.dr.width >> dsh : 1;
+            k.dr.height = k.dr.height > (int32_t)(1u << dsh) ? k.dr.height >> dsh : 1;
+            ds.mipLevel = 0;
+        } else if (d->orig_levels > sh && ds.mipLevel - sh < d->levels) {
+            ds.mipLevel -= sh;
         } else return;
     }
     // Vulkan refuses (vkEndCommandBuffer fails for the whole submission) a region outside either image or a blit the format cannot do: regions are clipped

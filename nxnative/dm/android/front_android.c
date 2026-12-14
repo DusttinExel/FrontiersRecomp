@@ -754,7 +754,8 @@ static void settings_load(void) {
         else
             graphics_driver_apply(atomic_load(&g_turnip_allowed));
         driver_scan_all();
-        atomic_store(&g_set_resolution, sxsg_auto_tier() == 0 ? 2 : 1);
+        int auto_res = (sxsg_sys_ram_mb() > 0 && sxsg_sys_ram_mb() <= 4608ull) ? 3 : (sxsg_auto_tier() == 0 ? 2 : 1);
+        atomic_store(&g_set_resolution, auto_res);
         graphics_fsr_init(-1);
         graphics_quality_init(-1);
         graphics_settings_apply();
@@ -811,7 +812,10 @@ static void settings_load(void) {
     }
     fclose(f);
     if (res_setting >= 0) atomic_store(&g_set_resolution, res_setting);
-    else atomic_store(&g_set_resolution, sxsg_auto_tier() == 0 ? 2 : 1);
+    else {
+        int auto_res = (sxsg_sys_ram_mb() > 0 && sxsg_sys_ram_mb() <= 4608ull) ? 3 : (sxsg_auto_tier() == 0 ? 2 : 1);
+        atomic_store(&g_set_resolution, auto_res);
+    }
     if (driver_setting == 1 && custom_setting[0] && access(custom_setting, R_OK) == 0 && has_adrenotools)
         graphics_driver_select(1, custom_setting, NULL);
     else if (driver_setting < 0 && env_driver && env_driver[0] == '/' && access(env_driver, R_OK) == 0 && has_adrenotools)
@@ -3111,14 +3115,14 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           if (g_program_index == 1) {
               // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs and Mali,
               // while flagship Adreno (e.g. 8 Elite Gen 5, Issue #11) keeps FP32 for crisp DOF/CoC/velocity passes.
-              setenv("DM_VK_FP16", (low_clock || is_mali_device()) ? "1" : "0", 0);
+              setenv("DM_VK_FP16", is_mali_device() ? "0" : (low_clock ? "1" : "0"), 0);
               // Sonic Generations: 15-worker-thread engine + 2-texture NVN swapchain.
               // Short spin handoff on flagship SoCs avoids futex stalls without overheating; mid/low SoCs sleep at once.
               setenv("DM_SVC_SPIN", low_clock ? "0" : "1", 0);
               setenv("DM_SVC_SPIN_US", low_clock ? "0" : "8", 0);
           } else {
               // Shadow Generations: MRT-only fragment FP16 preserves ARK cannon HDR headroom while compute stays in FP32.
-              setenv("DM_VK_FP16", "2", 0);
+              setenv("DM_VK_FP16", is_mali_device() ? "0" : "2", 0);
               // Shadow Generations: 30 worker threads — disable SVC busy-spin.
               setenv("DM_SVC_SPIN", "0", 0);
               setenv("DM_SVC_SPIN_US", "0", 0);

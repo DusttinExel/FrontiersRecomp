@@ -57,6 +57,14 @@ int vk_is_mali(void) {
     return g_vk_gpu.vendor == VENDOR_ARM || g_vk_gpu.driver == VK_DRIVER_ID_ARM_PROPRIETARY || g_vk_gpu.driver == VK_DRIVER_ID_MESA_PANVK;
 }
 
+int vk_is_mali_low(void) {
+    if (!vk_is_mali()) return 0;
+    const char *n = g_vk_gpu.dev_name;
+    return strstr(n, "MC1") != NULL || strstr(n, "MC2") != NULL ||
+           strstr(n, "G31") != NULL || strstr(n, "G51") != NULL ||
+           strstr(n, "G52") != NULL || strstr(n, "G57") != NULL;
+}
+
 int vk_is_adreno6xx(void) {
     if (g_vk_gpu.vendor != VENDOR_QUALCOMM) return 0;
     if (((g_vk_gpu.device >> 24) & 0xffu) == 6u) return 1;

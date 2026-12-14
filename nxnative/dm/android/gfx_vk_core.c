@@ -51,7 +51,8 @@ static uint64_t zc_chunk_size(void) {
         }
     }
     uint64_t ram = vk_sys_ram_mb();
-    if (ram <= 4608ull) return 32ull << 20;
+    if (ram <= 4608ull) return 16ull << 20;
+    if (ram <= 6656ull) return 32ull << 20;
     if (ram <= 9216ull) return 128ull << 20;
     return 256ull << 20;
 }
@@ -64,6 +65,7 @@ static int active_sub_slots(void) {
         if (n > 8) n = 8;   // NSLOT is declared with the submission ring below
         return n;
     }
+    if (vk_is_mali()) return 3;
     return vk_sys_ram_mb() <= 4608ull ? 4 : 8;
 }
 

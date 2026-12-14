@@ -464,7 +464,7 @@ static void spv_shadow_fast_ssss(uint32_t *w, uint32_t nw, uint64_t key) {
         w[br[nb - 1].pos + 1] = false_id;
         __atomic_add_fetch(&g_vk_sxs_ssss_patched, 1, __ATOMIC_RELAXED);
         VKLOG("Shadow fast SSSS: direct-combine patched compute shader %016llx (2 branches)", (unsigned long long)key);
-    } else if (nb == 0 && nw < 10000u) {
+    } else if (nb == 0 && nw < 40000u) {
         __atomic_add_fetch(&g_vk_sxs_ssss_patched, 1, __ATOMIC_RELAXED);
         VKLOG("Shadow fast SSSS: pre-patched optimized compute shader %016llx", (unsigned long long)key);
     } else {

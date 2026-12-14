@@ -425,7 +425,8 @@ static int bc_half_eligible(const tex_t *t, const vkfmt_t *f) {
     const nvn_texdesc *d = &t->d;
     if (d->samples > 1 || d->target == NVN_TEXTURE_TARGET_BUFFER || d->target == NVN_TEXTURE_TARGET_3D) return 0;
     if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
-    if (d->width < 4 || d->height < 4 || (d->width < 512 && d->height < 512)) return 0;
+    uint32_t min_dim = vk_sys_ram_mb() <= 4608ull ? 256u : 512u;
+    if (d->width < 4 || d->height < 4 || (d->width < min_dim && d->height < min_dim)) return 0;
     return f->vk == VK_FORMAT_R8G8B8A8_UNORM || f->vk == VK_FORMAT_R8G8B8A8_SRGB ||
            f->vk == VK_FORMAT_R8_UNORM || f->vk == VK_FORMAT_R8G8_UNORM ||
            f->vk == VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -603,10 +604,12 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
     im->levels = d->levels ? d->levels : 1; im->orig_levels = im->levels; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
     if (bc_half_eligible(t, f)) {
-        im->bc_half = 1;
-        im->w = im->w > 1 ? im->w >> 1 : 1;
-        im->h = im->h > 1 ? im->h >> 1 : 1;
-        if (im->levels > 1) im->levels--;
+        uint8_t sh = (im->orig_levels > 2 && (d->width >= 1024 || d->height >= 1024) &&
+                      (vk_sys_ram_mb() <= 6656ull || vk_is_mali_low())) ? 2u : 1u;
+        im->bc_half = sh;
+        im->w = im->w > (1u << sh) ? (im->w >> sh) : 1;
+        im->h = im->h > (1u << sh) ? (im->h >> sh) : 1;
+        if (im->levels > sh) im->levels -= sh; else im->levels = 1;
     }
     im->fmt = f->vk; im->vtype = vtype_of(d->target); im->aspect = aspect_of(f);
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, f->vk, &fp);
@@ -729,9 +732,9 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
     if (!bpb) { free(copy); VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
-    if (im->bc_half && im->orig_levels > 1) {
+    if (im->bc_half && im->orig_levels > im->bc_half) {
         for (unsigned lv = 0; lv < im->levels; lv++) {
-            unsigned slv = lv + 1u;
+            unsigned slv = lv + (unsigned)im->bc_half;
             uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
             uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
             for (unsigned ly = 0; ly < im->layers; ly++) {
@@ -973,9 +976,9 @@ void vk_tex_sweep(void) {
         }
     }
     uint64_t cold_ev = 0, cold_bytes = 0;
-    uint64_t trig_bytes = ram_mb <= 4608ull ? (144ull << 20) : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
-    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
-    uint64_t cold_idle  = ram_mb <= 4608ull ? 90ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
+    uint64_t trig_bytes = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
+    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (64ull << 20)  : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
+    uint64_t cold_idle  = ram_mb <= 4608ull ? 60ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
     uint64_t ev_cap     = ram_mb <= 4608ull ? 512ull : 256ull;
     if (g_img_bytes > trig_bytes) {
         evict_ent *ev = NULL; size_t nev = 0, ecap = 0;
@@ -1227,9 +1230,13 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     uint32_t nlv = vw && vw->set_levels ? vw->nlevels : 0;
     // Guest levels 0 and 1 share physical level 0. Remap both ends of a
     // partial view so it cannot sample one smaller mip beyond its range.
-    if (im->bc_half && im->orig_levels > 1) {
-        if (lv0) lv0--;
-        else if (nlv > 1) nlv--;
+    if (im->bc_half && im->orig_levels > im->bc_half) {
+        uint32_t sh = im->bc_half;
+        if (lv0 >= sh) lv0 -= sh;
+        else {
+            if (nlv > 0) nlv = (nlv > (sh - lv0)) ? (nlv - (sh - lv0)) : 1u;
+            lv0 = 0;
+        }
     }
     if (lv0 >= im->levels) lv0 = im->levels - 1;
     if (!nlv || nlv > im->levels - lv0) nlv = im->levels - lv0;

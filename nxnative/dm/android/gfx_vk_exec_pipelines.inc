@@ -157,7 +157,7 @@ static int async_pipe(const pkey *k) {   // 1: queued (the draw is left out); un
             return 0; } }   // (counted in this present too)
     if (!natt) return 0;
     pthread_mutex_lock(&g_apq_mu);
-    if (!g_apq_on) { g_apq_on = 1; for (int i = 0; i < 2; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, async_pipe_thread, NULL); pthread_attr_destroy(&a); } }
+    if (!g_apq_on) { g_apq_on = 1; int nthr = (vk_sys_ram_mb() <= 4608ull || vk_is_mali_low()) ? 1 : 2; for (int i = 0; i < nthr; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, async_pipe_thread, NULL); pthread_attr_destroy(&a); } }
     int ok = g_apq_h - g_apq_t < APQ; if (ok) { g_apq[g_apq_h % APQ] = *k; g_apq_h++; pthread_cond_signal(&g_apq_cv); }
     pthread_mutex_unlock(&g_apq_mu);
     if (ok) { uint64_t kh = driver_hash(k, sizeof *k); pthread_mutex_lock(&g_pipe_mu); if (!pipe_map_get(k, kh)) pipe_map_put(k, kh, PIPE_PENDING); pthread_mutex_unlock(&g_pipe_mu); }
