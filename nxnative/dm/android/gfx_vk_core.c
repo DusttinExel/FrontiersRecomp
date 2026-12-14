@@ -608,7 +608,7 @@ enum { ZCF_N = 128 };
 static uint64_t zcf_max_bytes(void) {
     uint64_t ram = vk_sys_ram_mb();
     if (ram <= 4608ull) return 16ull << 20;
-    if (ram <= 6656ull) return 128ull << 20;
+    if (ram <= 6656ull) return 32ull << 20;
     if (ram <= 8704ull) return 192ull << 20;
     return 384ull << 20;
 }
@@ -661,10 +661,12 @@ static uint64_t g_slab_used, g_slab_bytes;   // pools placed in slabs so far, sl
 static int slab_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_POOL_SLABS"); v = !(e && !atoi(e)); } return v; }
 static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported (no lock held)
     uint64_t sb = (uint64_t)SLAB_PAGES[c] << 12;
-    int low4 = vk_sys_ram_mb() <= 4608ull;
-    uint64_t smin = low4 ? (512ull << 10) : (2ull << 20);
-    uint64_t smax = low4 ? (2ull << 20) : (8ull << 20);
-    uint32_t n = low4 ? 16 : 64;
+    uint64_t ram = vk_sys_ram_mb();
+    int low4 = ram <= 4608ull;
+    int low6 = ram <= 6656ull;
+    uint64_t smin = low4 ? (512ull << 10) : low6 ? (1ull << 20) : (2ull << 20);
+    uint64_t smax = low4 ? (2ull << 20) : low6 ? (4ull << 20) : (8ull << 20);
+    uint32_t n = low4 ? 16 : low6 ? 32 : 64;
     if (sb * n < smin) n = (uint32_t)(smin / sb);
     if (sb * n > smax) n = (uint32_t)(smax / sb);
     if (n < 1) n = 1;
@@ -1693,12 +1695,13 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
     if (!b) {
         uint64_t ram = vk_sys_ram_mb();
-        VkDeviceSize img_blk_min = ram <= 4608ull ? (512u << 10) : (2u << 20);
-        VkDeviceSize img_blk_max = ram <= 4608ull ? (4u << 20) : ram <= 9216ull ? (16u << 20) : IMG_BLOCK;
+        int low6 = ram <= 6656ull;
+        VkDeviceSize img_blk_min = ram <= 4608ull ? (512u << 10) : low6 ? (1u << 20) : (2u << 20);
+        VkDeviceSize img_blk_max = ram <= 4608ull ? (4u << 20) : low6 ? (8u << 20) : ram <= 9216ull ? (16u << 20) : IMG_BLOCK;
         b = calloc(1, sizeof *b);
         if (!b) { pthread_mutex_unlock(&g_imgblk_mu); free(s); goto standalone; }
         b->type = type; b->cls = (uint32_t)c;
-        VkDeviceSize bs = img_class_size(c) * (ram <= 4608ull ? 16 : 64);
+        VkDeviceSize bs = img_class_size(c) * (ram <= 4608ull ? 16 : low6 ? 32 : 64);
         if (bs < img_blk_min) bs = img_blk_min;
         if (bs > img_blk_max) bs = img_blk_max;
         b->nslot = (uint32_t)(bs / img_class_size(c));   // 16..64 slots, 512 KB..32 MB by RAM budget
