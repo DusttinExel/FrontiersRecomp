@@ -642,6 +642,7 @@ static int fast_clear_empty_pass(void) {
     return 0;
 }
 static uint32_t g_pdiag_cnt, g_pdiag_inst, g_pdiag_ind, g_pdiag_idx, g_pdiag_prim;
+static uint64_t g_pdiag_vs, g_pdiag_fs;
 void vk_end_pass(void) {
     if (g_x_listpasses && S.pass_open == 1) { Dl_info di; void *ra = __builtin_return_address(0); uintptr_t base = dladdr((void *)vk_end_pass, &di) ? (uintptr_t)di.dli_fbase : 0; VKLOG("    ended from %#llx (%llu draws)", (unsigned long long)((uintptr_t)ra - base), (unsigned long long)g_pass_draws); list_reads("it"); }   // (DM_VK_TRACE_PASS=-2: who ends each pass)
     if (S.pass_open == 2 && P_cleared) {
@@ -662,12 +663,13 @@ void vk_end_pass(void) {
         void vk_pass_diag_set(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t);
         vk_pass_diag_set(g_pdiag_cnt, g_pdiag_inst, pflags, P_att[0].im ? P_att[0].im->off : 0, g_stn[1] > 0 ? g_stimg[1][0].off : 0);
         void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws, uint64_t vs, uint64_t fs, uint64_t cs);
-        vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0), S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, 0);
+        vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0), g_pdiag_vs, g_pdiag_fs, 0);
         pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; }
     }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
     g_pdiag_cnt = g_pdiag_inst = g_pdiag_ind = g_pdiag_idx = g_pdiag_prim = g_pdiag_fb_copy = 0;
+    g_pdiag_vs = g_pdiag_fs = 0;
     S.pass_open = 0; P_cleared = 0; P_cut_touch = 0; P_dep_detached = 0; P_dep_ro = 0; P_sten_ro = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; g_order_pending = 0;
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture

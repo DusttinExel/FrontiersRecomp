@@ -301,7 +301,8 @@ static void draw(const p_draw *d) {
     { static int nq, nn; if (g_var_now) { if (prim == 7) nq++; else nn++; if ((nq + nn) % 50 == 1) VKLOG("draws from the found one on: %d quads, %d others", nq, nn); } }
     uint32_t inst = d->instances ? (uint32_t)d->instances : 1;
     g_pdiag_cnt = (uint32_t)d->count; g_pdiag_inst = inst; g_pdiag_ind = d->ind != 0; g_pdiag_idx = 0; g_pdiag_prim = (uint32_t)d->prim;
-    crumb_record_draw(S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, g_pdiag_cnt, g_pdiag_inst, (uint8_t)g_pdiag_prim, 0, (uint8_t)g_pdiag_ind, g_pdiag_vb0, g_pdiag_vb0_sz, 0, g_pdiag_nbind, g_pdiag_def_slot);
+    g_pdiag_vs = S.sh[0] ? S.sh[0]->key : 0; g_pdiag_fs = S.sh[1] ? S.sh[1]->key : 0;
+    crumb_record_draw(g_pdiag_vs, g_pdiag_fs, g_pdiag_cnt, g_pdiag_inst, (uint8_t)g_pdiag_prim, 0, (uint8_t)g_pdiag_ind, g_pdiag_vb0, g_pdiag_vb0_sz, 0, g_pdiag_nbind, g_pdiag_def_slot);
     { static int n; if (n < 12 && (d->ind || (uint32_t)d->count > (1u << 20) || inst > (1u << 16))) { n++;
         VKLOG("unusual draw: count %u instances %u indirect %#llx prim %d first %d", (unsigned)d->count, inst, (unsigned long long)d->ind, d->prim, d->first); } }
     if (d->ind) {
@@ -417,7 +418,8 @@ static void draw_idx(const p_draw_idx *d) {
                 if (k > 800 || i + 1 == nv || i == mx) { VKLOG("ubo: vertices to %u:%s", i, t); k = 0; } } } }
     uint32_t inst = d->instances ? (uint32_t)d->instances : 1;
     g_pdiag_cnt = (uint32_t)d->count; g_pdiag_inst = inst; g_pdiag_ind = d->ind != 0; g_pdiag_idx = 1; g_pdiag_prim = (uint32_t)d->prim;
-    crumb_record_draw(S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, g_pdiag_cnt, g_pdiag_inst, (uint8_t)g_pdiag_prim, 1, (uint8_t)g_pdiag_ind, g_pdiag_vb0, g_pdiag_vb0_sz, d->ibuf, g_pdiag_nbind, g_pdiag_def_slot);
+    g_pdiag_vs = S.sh[0] ? S.sh[0]->key : 0; g_pdiag_fs = S.sh[1] ? S.sh[1]->key : 0;
+    crumb_record_draw(g_pdiag_vs, g_pdiag_fs, g_pdiag_cnt, g_pdiag_inst, (uint8_t)g_pdiag_prim, 1, (uint8_t)g_pdiag_ind, g_pdiag_vb0, g_pdiag_vb0_sz, d->ibuf, g_pdiag_nbind, g_pdiag_def_slot);
     { static int n; if (n < 12 && (d->itype == 0 || d->ind || (uint32_t)d->count > (1u << 20) || inst > (1u << 16))) { n++;
         VKLOG("unusual indexed draw: itype %d count %u instances %u indirect %#llx prim %d base vertex %d", d->itype, (unsigned)d->count, inst, (unsigned long long)d->ind, d->prim, d->base_vertex); } }
     if (d->ind) { VkBuffer b; VkDeviceSize o; bc_index(cb, ib, io, it); if (!vk_buf_at(d->ind, mcb ? (uint64_t)d->mdi_stride * (uint64_t)d->mdi_max : 20, &b, &o)) VKRED_ONCE(97, "indexed indirect draw arguments outside the memory pools");

@@ -472,6 +472,57 @@ static void spv_shadow_fast_ssss(uint32_t *w, uint32_t nw, uint64_t key) {
     }
 }
 
+// Shadow Generations Chaos Control blur shader fb08db52af5d4b28 increments its signed int loop
+// counter via OpBitcast(float) -> OpFAdd(+1.0f) -> OpBitcast(int). Negative counters (-4) become
+// quiet/signaling -NaN; Mali preserves the NaN sign bit on FADD, looping forever (4.1s timeout).
+// Replace that OpBitcast(int) result with OpIAdd(int, src, int_1).
+static uint32_t *spv_shadow_fix_cc_loop(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    if (key != 0xfb08db52af5d4b28ull || !w || !nw_io || *nw_io < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t nw = *nw_io, bound = w[3];
+    uint32_t int_ty = 0, flt_ty = 0, int_1 = 0, flt_1 = 0;
+    uint32_t *bc_i2f = calloc(bound, sizeof(uint32_t));
+    uint32_t *fadd_1 = calloc(bound, sizeof(uint32_t));
+    if (!bc_i2f || !fadd_1) { free(bc_i2f); free(fadd_1); return w; }
+    uint32_t match_pos = 0, match_res = 0, match_src = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (op == 21 && wc >= 4 && w[i + 2] == 32 && w[i + 3] == 1) int_ty = w[i + 1];
+        else if (op == 22 && wc >= 3 && w[i + 2] == 32) flt_ty = w[i + 1];
+        else if (op == 43 && wc >= 4) {
+            if (int_ty && w[i + 1] == int_ty && w[i + 3] == 1u) int_1 = w[i + 2];
+            else if (flt_ty && w[i + 1] == flt_ty && w[i + 3] == 0x3f800000u) flt_1 = w[i + 2];
+        } else if (op == 124 && wc == 4) {
+            if (flt_ty && w[i + 1] == flt_ty && w[i + 2] < bound) bc_i2f[w[i + 2]] = w[i + 3];
+            else if (int_ty && w[i + 1] == int_ty && w[i + 3] < bound && fadd_1[w[i + 3]] != 0) {
+                match_pos = i; match_res = w[i + 2]; match_src = fadd_1[w[i + 3]];
+                break;
+            }
+        } else if (op == 129 && wc == 5 && flt_ty && w[i + 1] == flt_ty && w[i + 2] < bound && flt_1) {
+            if (w[i + 3] < bound && bc_i2f[w[i + 3]] && w[i + 4] == flt_1) fadd_1[w[i + 2]] = bc_i2f[w[i + 3]];
+            else if (w[i + 4] < bound && bc_i2f[w[i + 4]] && w[i + 3] == flt_1) fadd_1[w[i + 2]] = bc_i2f[w[i + 4]];
+        }
+        i += wc;
+    }
+    free(bc_i2f); free(fadd_1);
+    if (match_pos && int_ty && int_1) {
+        uint32_t *out = malloc((nw + 1) * sizeof(uint32_t));
+        if (out) {
+            memcpy(out, w, match_pos * sizeof(uint32_t));
+            out[match_pos] = (5u << 16) | 128u;
+            out[match_pos + 1] = int_ty;
+            out[match_pos + 2] = match_res;
+            out[match_pos + 3] = match_src;
+            out[match_pos + 4] = int_1;
+            memcpy(out + match_pos + 5, w + match_pos + 4, (nw - (match_pos + 4)) * sizeof(uint32_t));
+            free(w); w = out; *nw_io = nw + 1;
+            static int logged;
+            if (!logged++) VKLOG("Shadow Chaos Control fix: shader %016llx patched float-bitcast loop increment to OpIAdd", (unsigned long long)key);
+        }
+    }
+    return w;
+}
+
 // Sonic X Shadow Generations: the 6 ~1 MB HBAO+SSS shaders (258-261 depth samples per 960x540 px) start with a depth-cutoff
 // early return that outputs vec4(1, 1, 1, 1). Forcing that first OpBranchConditional + its 4 OpSelect guards to true lets the
 // driver's compiler fold the 54k-line shader into ~584 bytes (saves 133M+ texture fetches/frame).
@@ -1621,6 +1672,7 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     spv_shadow_gbuf_unorm8(w, nw, stage, key);
     if (stage == 5) spv_shadow_fast_ssss(w, nw, key);
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);
+    if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
     else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);
