@@ -523,6 +523,184 @@ static uint32_t *spv_shadow_fix_cc_loop(uint32_t *w, uint32_t *nw_io, uint64_t k
     return w;
 }
 
+// Clamp dynamic indices into Private/Function-scope arrays (OpVariable Private/Function)
+// to [0 .. N-1]. On Arm Mali, out-of-bounds Private/Function-array accesses index past the
+// per-core TLS region and raise GROUP_ERROR_FATAL TRANSLATION_FAULT_0 (0x2c0) (e.g., 516
+// Sonic shaders with uint[8] including Chemical Plant's ae6b9c6e262d5a7a and 0161d87252894c03,
+// plus 4 Shadow shaders with length 132).
+static uint32_t *spv_clamp_fn_array_idx(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    if (!w || !nw_io || *nw_io < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t nw = *nw_io, bound = w[3], first_fn = 0, bool_ty = 0;
+    uint8_t *is_i32 = calloc(bound, 1);
+    uint8_t *is_const = calloc(bound, 1);
+    uint32_t *const_val = calloc(bound, sizeof(uint32_t));
+    uint32_t *res_ty = calloc(bound, sizeof(uint32_t));
+    uint32_t *arr_len = calloc(bound, sizeof(uint32_t));
+    uint32_t *ptr_fn_arr_len = calloc(bound, sizeof(uint32_t));
+    uint32_t *fn_var_len = calloc(bound, sizeof(uint32_t));
+    if (!is_i32 || !is_const || !const_val || !res_ty || !arr_len || !ptr_fn_arr_len || !fn_var_len) goto cleanup;
+
+    uint32_t n_dyn = 0, need_bool = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (!first_fn && op == 54) first_fn = i;
+        if (op == 20 && wc == 2) bool_ty = w[i + 1];
+        else if (op == 21 && wc >= 4 && w[i + 1] < bound && w[i + 2] == 32) is_i32[w[i + 1]] = 1;
+        else if (op == 43 && wc >= 4 && w[i + 2] < bound) {
+            is_const[w[i + 2]] = 1;
+            const_val[w[i + 2]] = w[i + 3];
+            res_ty[w[i + 2]] = w[i + 1];
+        } else if (op == 28 && wc >= 4 && w[i + 1] < bound && w[i + 3] < bound && is_const[w[i + 3]]) {
+            arr_len[w[i + 1]] = const_val[w[i + 3]];
+        } else if (op == 32 && wc >= 4 && w[i + 1] < bound && (w[i + 2] == 6 || w[i + 2] == 7) &&
+                   w[i + 3] < bound && arr_len[w[i + 3]] > 0) {
+            ptr_fn_arr_len[w[i + 1]] = arr_len[w[i + 3]];
+        } else if (op == 59 && wc >= 4 && w[i + 2] < bound && (w[i + 3] == 6 || w[i + 3] == 7) &&
+                   w[i + 1] < bound && ptr_fn_arr_len[w[i + 1]] > 0) {
+            fn_var_len[w[i + 2]] = ptr_fn_arr_len[w[i + 1]];
+        } else if ((op == 65 || op == 66) && wc >= 5 && w[i + 2] < bound) {
+            res_ty[w[i + 2]] = w[i + 1];
+            if (w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 && w[i + 4] < bound &&
+                !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+                uint32_t N = fn_var_len[w[i + 3]];
+                if ((N & (N - 1u)) != 0) need_bool = 1;
+                n_dyn++;
+            }
+        } else if ((op == 1 || op == 12 || op == 55 || op == 57 ||
+                   (op >= 59 && op <= 245 && op != 62 && op != 63 && op != 64 &&
+                    !(op >= 71 && op <= 75) && op != 99 && op != 224 && op != 225 && op != 226)) &&
+                   wc >= 3 && w[i + 2] < bound) {
+            res_ty[w[i + 2]] = w[i + 1];
+        }
+        i += wc;
+    }
+    if (!n_dyn || !first_fn) goto cleanup;
+
+    uint32_t new_bound = bound;
+    int emit_bool = (need_bool && !bool_ty);
+    if (emit_bool) bool_ty = new_bound++;
+
+    // Collect only the distinct (ity, val) constants needed for clamping dynamic accesses.
+    typedef struct { uint32_t ty, val, id; int is_new; } spv_clamp_ctab_t;
+    spv_clamp_ctab_t ctab[64];
+    int nctab = 0;
+    for (uint32_t i = first_fn; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if ((op == 65 || op == 66) && wc >= 5 && w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 &&
+            w[i + 4] < bound && !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+            uint32_t N = fn_var_len[w[i + 3]], ity = res_ty[w[i + 4]];
+            uint32_t need_vals[2] = {0, 0}; int nn = 0;
+            if ((N & (N - 1u)) == 0) { need_vals[nn++] = N - 1u; }
+            else { need_vals[nn++] = N; need_vals[nn++] = 0u; }
+            for (int v = 0; v < nn; v++) {
+                int found = 0;
+                for (int k = 0; k < nctab; k++) {
+                    if (ctab[k].ty == ity && ctab[k].val == need_vals[v]) { found = 1; break; }
+                }
+                if (!found && nctab < 64) {
+                    ctab[nctab++] = (spv_clamp_ctab_t){ity, need_vals[v], 0u, 0};
+                }
+            }
+        }
+        i += wc;
+    }
+    if (!nctab) goto cleanup;
+
+    // Match against existing global OpConstants, allocating new IDs only for missing ones.
+    for (uint32_t i = 5; i < first_fn;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > first_fn) break;
+        if (op == 43 && wc >= 4 && w[i + 1] < bound && is_i32[w[i + 1]]) {
+            for (int k = 0; k < nctab; k++) {
+                if (ctab[k].id == 0u && ctab[k].ty == w[i + 1] && ctab[k].val == w[i + 3]) {
+                    ctab[k].id = w[i + 2];
+                    ctab[k].is_new = 0;
+                }
+            }
+        }
+        i += wc;
+    }
+    uint32_t n_new_consts = 0;
+    for (int k = 0; k < nctab; k++) {
+        if (ctab[k].id == 0u) {
+            ctab[k].id = new_bound++;
+            ctab[k].is_new = 1;
+            n_new_consts++;
+        }
+    }
+
+    uint32_t *out = malloc((size_t)(nw + 16u + n_new_consts * 4u + n_dyn * 11u) * sizeof(uint32_t));
+    if (!out) goto cleanup;
+    memcpy(out, w, 5 * sizeof(uint32_t));
+    uint32_t o = 5, n_clamped = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (i == first_fn) {
+            if (emit_bool) {
+                out[o++] = (2u << 16) | 20u;
+                out[o++] = bool_ty;
+            }
+            for (int k = 0; k < nctab; k++) if (ctab[k].is_new) {
+                out[o++] = (4u << 16) | 43u;
+                out[o++] = ctab[k].ty;
+                out[o++] = ctab[k].id;
+                out[o++] = ctab[k].val;
+            }
+        }
+        if ((op == 65 || op == 66) && wc >= 5 && w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 &&
+            w[i + 4] < bound && !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+            uint32_t N = fn_var_len[w[i + 3]], idx = w[i + 4], ity = res_ty[idx];
+            uint32_t clamped_id = 0;
+            if ((N & (N - 1u)) == 0) {
+                uint32_t mask_id = 0;
+                for (int k = 0; k < nctab; k++) if (ctab[k].ty == ity && ctab[k].val == N - 1u) { mask_id = ctab[k].id; break; }
+                if (mask_id) {
+                    clamped_id = new_bound++;
+                    out[o++] = (5u << 16) | 199u; // OpBitwiseAnd
+                    out[o++] = ity; out[o++] = clamped_id; out[o++] = idx; out[o++] = mask_id;
+                }
+            } else {
+                uint32_t n_id = 0, z_id = 0;
+                for (int k = 0; k < nctab; k++) {
+                    if (ctab[k].ty == ity && ctab[k].val == N) n_id = ctab[k].id;
+                    if (ctab[k].ty == ity && ctab[k].val == 0u) z_id = ctab[k].id;
+                }
+                if (n_id && z_id) {
+                    uint32_t cmp_id = new_bound++;
+                    clamped_id = new_bound++;
+                    out[o++] = (5u << 16) | 176u; // OpULessThan
+                    out[o++] = bool_ty; out[o++] = cmp_id; out[o++] = idx; out[o++] = n_id;
+                    out[o++] = (6u << 16) | 169u; // OpSelect
+                    out[o++] = ity; out[o++] = clamped_id; out[o++] = cmp_id; out[o++] = idx; out[o++] = z_id;
+                }
+            }
+            memcpy(out + o, w + i, wc * sizeof(uint32_t));
+            if (clamped_id) {
+                out[o + 4] = clamped_id;
+                n_clamped++;
+            }
+            o += wc;
+        } else {
+            memcpy(out + o, w + i, wc * sizeof(uint32_t));
+            o += wc;
+        }
+        i += wc;
+    }
+    out[3] = new_bound;
+    free(w); w = out; *nw_io = o;
+    if (n_clamped) {
+        static int logged;
+        if (logged++ < 8) VKLOG("Mali TLS guard: shader %016llx clamped %u dynamic Private/Function-array index(es)", (unsigned long long)key, n_clamped);
+    }
+
+cleanup:
+    free(is_i32); free(is_const); free(const_val); free(res_ty); free(arr_len); free(ptr_fn_arr_len); free(fn_var_len);
+    return w;
+}
+
 // Sonic X Shadow Generations: the 6 ~1 MB HBAO+SSS shaders (258-261 depth samples per 960x540 px) start with a depth-cutoff
 // early return that outputs vec4(1, 1, 1, 1). Forcing that first OpBranchConditional + its 4 OpSelect guards to true lets the
 // driver's compiler fold the 54k-line shader into ~584 bytes (saves 133M+ texture fetches/frame).
@@ -1673,6 +1851,7 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     if (stage == 5) spv_shadow_fast_ssss(w, nw, key);
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);
     if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);
+    w = spv_clamp_fn_array_idx(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
     else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);

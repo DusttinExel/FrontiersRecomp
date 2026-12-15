@@ -341,10 +341,9 @@ static const char *const LAYOUT_NAMES[2] = {"tablet", "phone"};
 static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp(OV_LAYOUTS[0][i].name, n)) return i; return -1; }
 int dm_opmode(void);   // hle_oe.c: the operation mode selected independently of internal resolution
 static _Atomic int g_target_fps, g_graphics_diagnostics;
-enum { DIAG_MODE_COUNT = 8 };
+enum { DIAG_MODE_COUNT = 6 };
 static const char *const DIAG_MODE_NAMES[DIAG_MODE_COUNT] = {
-    "Off", "Timing", "Flat VS", "DynRP+Raw", "NoCull", "NoZeroCopy",
-    "Mali:NoSplit", "Mali:SkipChemFS"
+    "Off", "Timing", "Flat VS", "DynRP+Raw", "NoCull", "NoZeroCopy"
 };
 void dm_menu_diag_label(char *out, int cap) {
     int m = atomic_load(&g_graphics_diagnostics);
@@ -355,31 +354,22 @@ void nvn_present_config(int hz, int display_mode);
 static void graphics_diagnostics_start(void) {
     int m = atomic_load(&g_graphics_diagnostics);
     if (m <= 0 || m >= DIAG_MODE_COUNT) return;
-    if (m == 1 || m == 6 || m == 7) {
-        if (m == 1) {
-            char path[700];
-            snprintf(path, sizeof path, "%s/fps-timing.tsv", g_root);
-            setenv("DM_NVN_TSV", path, 1);
-            setenv("DM_NVN_TSV_CALLS", "0", 1);
-            // The TSV already stores every frame; avoid one synchronous log write per dropped frame.
-            unsetenv("DM_SLOWFRAME");
-            setenv("DM_VK_SAMP_LOG", "128", 1);
-            setenv("DM_VK_LOG_UPLOADS", "1", 1);
-            setenv("DM_VK_LOG_SPARSE", "1", 1);
-            setenv("DM_VK_PRESENT_EXTENTS", "1", 0);
-        }
+    if (m == 1) {
+        char path[700];
+        snprintf(path, sizeof path, "%s/fps-timing.tsv", g_root);
+        setenv("DM_NVN_TSV", path, 1);
+        setenv("DM_NVN_TSV_CALLS", "0", 1);
+        // The TSV already stores every frame; avoid one synchronous log write per dropped frame.
+        unsetenv("DM_SLOWFRAME");
+        setenv("DM_VK_SAMP_LOG", "128", 1);
+        setenv("DM_VK_LOG_UPLOADS", "1", 1);
+        setenv("DM_VK_LOG_SPARSE", "1", 1);
+        setenv("DM_VK_PRESENT_EXTENTS", "1", 0);
         setenv("DM_VK_PIPE_LOG", "2", 0);
         setenv("DM_VK_MEM_DIAG", "1", 1);
         setenv("DM_VK_PASS_TIMES", "1", 1);
         setenv("DM_VK_PASS_SPIKE", "100", 0);
         setenv("DM_VK_CRUMBS", "1", 1);
-        if (m == 6) {
-            setenv("DM_VK_PASS_SPLIT", "0", 1);
-            setenv("DM_VK_PASS_SPLIT_DEPTH", "0", 1);
-            setenv("DM_VK_CB_DRAWS", "4096", 1);
-        } else if (m == 7) {
-            setenv("DM_VK_X_SKIPFS", "de71c5077f3856e1,02e057c9b59dabca,ae6b9c6e262d5a7a,8cbad57fc166f840,e21eb5185fdffd2a", 1);
-        }
         // Frame dumps perform synchronous GPU readback. Keep them opt-in via
         // env.txt so ordinary timing captures do not stall a loading transition.
     } else if (m == 2) {
