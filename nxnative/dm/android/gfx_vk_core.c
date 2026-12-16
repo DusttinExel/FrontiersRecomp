@@ -1873,10 +1873,11 @@ int vk_persist_pool_rotate(void) {
 }
 int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceSize *off) {
     if (!data || n > PDRV_MAX_BYTES) return 0;
+    const uint32_t max_slots = vk_sys_ram_mb() <= 4608ull ? (PDRV_SLOTS / 2u) : PDRV_SLOTS;
     typeof(g_pp[0]) *p = &g_pp[g_pp_cur];
     if (p->pdrv_bad) return 0;
     if (!p->pdrv_buf) {
-        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)PDRV_SLOTS * 0x1000,
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)max_slots * 0x1000,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
         VkDeviceMemory m = VK_NULL_HANDLE; void *map = NULL; uint8_t *cpu = NULL; VkMemoryRequirements rq;
         if (vkCreateBuffer(V.dev, &bi, NULL, &p->pdrv_buf)) { p->pdrv_bad = 1; return 0; }
@@ -1884,7 +1885,7 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size,
             vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
         if (vkAllocateMemory(V.dev, &ai, NULL, &m) || vkBindBufferMemory(V.dev, p->pdrv_buf, m, 0) ||
-            vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map) || !(cpu = malloc(PDRV_SLOTS * PDRV_MAX_BYTES))) {
+            vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map) || !(cpu = malloc((size_t)max_slots * PDRV_MAX_BYTES))) {
             (void)map;
             if (m) vkFreeMemory(V.dev, m, NULL);
             vkDestroyBuffer(V.dev, p->pdrv_buf, NULL);
@@ -1898,7 +1899,7 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
         unsigned b = (slot + step) & (PDRV_HT - 1);
         int16_t idx = p->pdrv_ht[b];
         if (idx < 0) {
-            if (p->pdrv_n >= PDRV_SLOTS) return 0;
+            if (p->pdrv_n >= max_slots) return 0;
             int16_t ni = (int16_t)p->pdrv_n++;
             uint8_t *dst = p->pdrv_map + (size_t)ni * 0x1000;
             memcpy(dst, data, n); memset(dst + n, 0, 0x1000 - n);
@@ -1920,9 +1921,9 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
 VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout l) {
     const uint32_t *need = dsl_need_lookup(l);
     int low4 = vk_sys_ram_mb() <= 4608ull;
-    uint32_t max_sets = low4 ? (P_DP_SETS / 2u) : P_DP_SETS;
+    uint32_t max_sets = low4 ? (P_DP_SETS / 4u) : P_DP_SETS;
     uint32_t cap[10];
-    for (int t = 0; t < 10; t++) cap[t] = low4 ? (P_DP_CAP[t] / 2u) : P_DP_CAP[t];
+    for (int t = 0; t < 10; t++) cap[t] = low4 ? (P_DP_CAP[t] / 4u) : P_DP_CAP[t];
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!g_pp[g_pp_cur].pool) g_pp[g_pp_cur].pool = create_descriptor_pool(max_sets, cap);
         int fits = g_pp[g_pp_cur].sets < max_sets;

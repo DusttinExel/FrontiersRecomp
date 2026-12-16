@@ -3116,16 +3116,16 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           long max_mhz = sxsg_cpu_max_mhz();
           int low_clock = max_mhz > 0 && max_mhz < 2600;
           if (g_program_index == 1) {
-              // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs and Mali,
-              // while flagship Adreno (e.g. 8 Elite Gen 5, Issue #11) keeps FP32 for crisp DOF/CoC/velocity passes.
-              setenv("DM_VK_FP16", is_mali_device() ? "0" : (low_clock ? "1" : "0"), 0);
+              // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs (incl. Mali-G57),
+              // while flagship SoCs (8 Elite, Dimensity 8400+) keep FP32 for crisp DOF/CoC/velocity passes.
+              setenv("DM_VK_FP16", low_clock ? "1" : "0", 0);
               // Sonic Generations: 15-worker-thread engine + 2-texture NVN swapchain.
               // Short spin handoff on flagship SoCs avoids futex stalls without overheating; mid/low SoCs sleep at once.
               setenv("DM_SVC_SPIN", low_clock ? "0" : "1", 0);
               setenv("DM_SVC_SPIN_US", low_clock ? "0" : "8", 0);
           } else {
               // Shadow Generations: MRT-only fragment FP16 preserves ARK cannon HDR headroom while compute stays in FP32.
-              setenv("DM_VK_FP16", is_mali_device() ? "0" : "2", 0);
+              setenv("DM_VK_FP16", "2", 0);
               // Shadow Generations: 30 worker threads — disable SVC busy-spin.
               setenv("DM_SVC_SPIN", "0", 0);
               setenv("DM_SVC_SPIN_US", "0", 0);
