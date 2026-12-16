@@ -553,6 +553,11 @@ static vkimg_t *texture_storage_lookup(akey *k, const tex_t *t) {
     if (!im && !metadata) *k = family;
     return NULL;
 }
+static void tex_akey(const tex_t *t, const vkfmt_t *f, akey *k) {
+    memset(k, 0, sizeof *k); k->pool = (uint64_t)(uintptr_t)t->pool; k->off = t->off; k->d = t->d;
+    k->d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+                  NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+}
 // The sRGB / UNORM twin of a format (the one reinterpretation games make of uncompressed colour targets), VK_FORMAT_UNDEFINED when it has none
 static VkFormat srgb_twin(VkFormat f) {
     switch (f) {
@@ -898,12 +903,11 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     const vkfmt_t *f = vk_fmt(t->d.format);
     if (!f) { VKRED_ONCE(14, "texture format %#x has no Vulkan counterpart here (first case %ux%u target %d)", t->d.format, t->d.width, t->d.height, t->d.target); return NULL; }
     if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) return NULL;   // buffer textures: texel buffer views of the pool (vk_tex_view)
-    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
     // flags that do not change the storage's layout are not part of the key: on the Switch two textures over the same memory that differ only in them see the
     // same texels. Xenoblade Chronicles 3 renders its shadow maps and depth-stencil buffer through textures with COMPRESSIBLE and samples them through others with
     // IMAGE added; as separate images those were never written, the shadows were total and the stencil's material tags 0, and its lit scene black. IMAGE stays
     // in the key for colour formats (it gives the image storage usage), not for depth and stencil, which cannot be storage images
-    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    akey k; tex_akey(t, f, &k);
     int keyed = t->pool != NULL;
     // CPU-write marks affect uploads below, never storage identity. Packaged
     // initialization metadata may close a family but cannot split existing peers.
@@ -916,7 +920,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += im->gpu_bytes ? im->gpu_bytes : t->L.size;
         if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
     }
-    im->used = g_tex_frame;
+    im->used = g_tex_frame; im->released = 0;
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
     int first = !__atomic_exchange_n(&im->looked, 1, __ATOMIC_ACQ_REL);   // its first use is the first lookup inside a submission, not its creation (which may have been outside one)
@@ -992,6 +996,34 @@ void vk_tex_sweep(void) {
             runs = nvn_dirty_runs();
         }
     }
+    uint64_t rel_ev = 0, rel_bytes = 0;
+    uint64_t rel_idle = ram_mb <= 4608ull ? 15ull : 60ull;
+    {
+        akey rks[1024]; int nrk = 0;
+        for (uint32_t i = 0; i < g_by_key.cap && nrk < 1024; i++) {
+            vkimg_t *im = g_by_key.vals[i];
+            if (!im || !im->released || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
+            memcpy(&rks[nrk++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey));
+        }
+        for (int i = 0; i < nrk; i++) {
+            vkimg_t *o = nvn_hm_get(&g_by_key, &rks[i]);
+            if (!o || !o->released) continue;
+            uint64_t sz = o->gpu_bytes ? o->gpu_bytes : (o->size > 0 ? (uint64_t)o->size : 0);
+            nvn_hm_del(&g_by_key, &rks[i]); img_drop(o); g_img_evicted++; rel_ev++; rel_bytes += sz;
+        }
+        uint64_t rss[256]; int nrs = 0;
+        for (uint32_t i = 0; i < g_by_serial.cap && nrs < 256; i++) {
+            vkimg_t *im = g_by_serial.vals[i];
+            if (!im || !im->released || g_tex_frame <= im->used || g_tex_frame - im->used < rel_idle) continue;
+            memcpy(&rss[nrs++], g_by_serial.keys + (size_t)i * g_by_serial.klen, sizeof(uint64_t));
+        }
+        for (int i = 0; i < nrs; i++) {
+            vkimg_t *o = nvn_hm_get(&g_by_serial, &rss[i]);
+            if (!o || !o->released) continue;
+            uint64_t sz = o->gpu_bytes ? o->gpu_bytes : (o->size > 0 ? (uint64_t)o->size : 0);
+            nvn_hm_del(&g_by_serial, &rss[i]); img_drop(o); g_img_evicted++; rel_ev++; rel_bytes += sz;
+        }
+    }
     uint64_t cold_ev = 0, cold_bytes = 0;
     uint64_t trig_bytes = ram_mb <= 4608ull ? (96ull << 20)  : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
     uint64_t tgt_bytes  = ram_mb <= 4608ull ? (64ull << 20)  : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
@@ -1027,6 +1059,7 @@ void vk_tex_sweep(void) {
     free(v);
     static uint64_t total; total += idle + lru;
     if (idle || lru) __atomic_fetch_add(&g_pkg_rel_gen, 1, __ATOMIC_RELEASE);
+    if (rel_ev) VKLOG("images: reclaimed %llu finalized textures (%.1f MB freed; %llu live, %.0f MB left)", (unsigned long long)rel_ev, rel_bytes / 1048576.0, (unsigned long long)live_n, live_bytes / 1048576.0);
     if (cold_ev) VKLOG("images: evicted %llu cold packaged textures (%.1f MB freed; %llu live, %.0f MB left)", (unsigned long long)cold_ev, cold_bytes / 1048576.0, (unsigned long long)live_n, live_bytes / 1048576.0);
     if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory)", (unsigned long long)live_n, live_bytes / 1048576.0, (unsigned long long)live_evicted);
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
@@ -1156,23 +1189,72 @@ void mtl_tex_init(const tex_t *t) { (void)t; }
 uint64_t nvn_jobs_queued(void); uint64_t nvn_replaying_job(void);
 typedef struct { uint64_t serial, seq; } cwrel_t;
 static cwrel_t *g_cwrel; static int g_ncwrel, g_capcwrel;   // under g_cw_mu
-void mtl_tex_release(tex_t *t) {   // images belong to their storage key, dropped with the pool; the serial's CPU-written mark goes (serials are never reused: kept, the table grew by one entry per CPU-written texture made)
-    if (!t->serial) return;
+typedef struct { akey k; uint64_t serial, seq; uint8_t keyed; } imgrel_t;
+static imgrel_t *g_imgrel; static int g_nimgrel, g_capimgrel;   // under g_cw_mu
+static void mark_img_released(const imgrel_t *r) {   // g_img_mu held (never inside g_cw_mu)
+    vkimg_t *im = NULL;
+    if (r->keyed) {
+        im = nvn_hm_get(&g_by_key, &r->k);
+        if (!im) {
+            unsigned bit = texture_family_bit(r->k.d.format);
+            if (bit) { akey fam = r->k; fam.family = 1; fam.d.format = texture_backing_format(r->k.d.format); im = nvn_hm_get(&g_by_key, &fam); }
+        }
+    } else {
+        im = nvn_hm_get(&g_by_serial, &r->serial);
+    }
+    if (im) im->released = 1;
+}
+void mtl_tex_release(tex_t *t) {   // mark finalized textures so vk_tex_sweep reclaims VRAM once queued jobs finish
+    if (!t || !t->serial) return;
     uint64_t seq = nvn_jobs_queued();
+    imgrel_t ir; int has_ir = 0;
+    if (t->d.target != NVN_TEXTURE_TARGET_BUFFER) {
+        const vkfmt_t *f = vk_fmt(t->d.format);
+        if (f) {
+            has_ir = 1; ir.serial = t->serial; ir.seq = seq; ir.keyed = t->pool != NULL;
+            if (ir.keyed) tex_akey(t, f, &ir.k); else memset(&ir.k, 0, sizeof ir.k);
+        }
+    }
     pthread_mutex_lock(&g_cw_mu);
     if (!seq) nvn_hm_del(&g_cpu_written, &t->serial);
     else if (nvn_hm_get(&g_cpu_written, &t->serial)) {
         if (g_ncwrel == g_capcwrel) { g_capcwrel = g_capcwrel ? 2 * g_capcwrel : 256; g_cwrel = realloc(g_cwrel, sizeof *g_cwrel * (size_t)g_capcwrel); if (!g_cwrel) die("[vk] texture release list allocation failed"); }
         g_cwrel[g_ncwrel++] = (cwrel_t){t->serial, seq};
     }
+    if (has_ir && seq) {
+        if (g_nimgrel == g_capimgrel) { g_capimgrel = g_capimgrel ? 2 * g_capimgrel : 256; g_imgrel = realloc(g_imgrel, sizeof *g_imgrel * (size_t)g_capimgrel); if (!g_imgrel) die("[vk] image release list allocation failed"); }
+        g_imgrel[g_nimgrel++] = ir;
+    }
     pthread_mutex_unlock(&g_cw_mu);
+    if (has_ir && !seq) { pthread_mutex_lock(&g_img_mu); mark_img_released(&ir); pthread_mutex_unlock(&g_img_mu); }
 }
 void vk_tex_release_drain(void) {   // the replay thread, at each submission (vk_exec_reset): the releases made before the job being replayed was queued
     uint64_t job = nvn_replaying_job(); if (!job) return;
+    imgrel_t stack_buf[64]; imgrel_t *ready = stack_buf; int nready = 0, capready = 64;
     pthread_mutex_lock(&g_cw_mu);
     int o = 0; for (int i = 0; i < g_ncwrel; i++) { if (g_cwrel[i].seq < job) nvn_hm_del(&g_cpu_written, &g_cwrel[i].serial); else g_cwrel[o++] = g_cwrel[i]; }
     g_ncwrel = o;
+    o = 0;
+    for (int i = 0; i < g_nimgrel; i++) {
+        if (g_imgrel[i].seq < job) {
+            if (nready == capready) {
+                capready *= 2;
+                imgrel_t *nw = (ready == stack_buf) ? malloc(sizeof *ready * (size_t)capready) : realloc(ready, sizeof *ready * (size_t)capready);
+                if (!nw) die("[vk] image release drain allocation failed");
+                if (ready == stack_buf) memcpy(nw, stack_buf, sizeof *ready * (size_t)nready);
+                ready = nw;
+            }
+            ready[nready++] = g_imgrel[i];
+        } else g_imgrel[o++] = g_imgrel[i];
+    }
+    g_nimgrel = o;
     pthread_mutex_unlock(&g_cw_mu);
+    if (nready) {
+        pthread_mutex_lock(&g_img_mu);
+        for (int i = 0; i < nready; i++) mark_img_released(&ready[i]);
+        pthread_mutex_unlock(&g_img_mu);
+        if (ready != stack_buf) free(ready);
+    }
 }
 int mtl_tex_gpu_owned(uint64_t serial) { (void)serial; return 0; }
 

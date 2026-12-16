@@ -120,7 +120,7 @@ struct vkimg {
     VkImage img; VkDeviceMemory mem; void *sub; VkFormat fmt; VkImageViewType vtype; VkImageAspectFlags aspect;
     uint32_t w, h, d, layers, levels, samples; int target, nvn_format;
     uint32_t orig_levels;
-    uint8_t bc_half;
+    uint8_t bc_half, released;
     uint64_t gpu_bytes;
     VkImageLayout layout;           // version 1 keeps every image in GENERAL after its first use
     uint8_t family_formats, family_closed;   // logical family members already shared; packaged metadata prevents adding new formats

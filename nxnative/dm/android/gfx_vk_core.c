@@ -53,7 +53,6 @@ static uint64_t zc_chunk_size(void) {
     uint64_t ram = vk_sys_ram_mb();
     if (ram <= 4608ull) return 16ull << 20;
     if (ram <= 6656ull) return 32ull << 20;
-    if (ram <= 9216ull) return 128ull << 20;
     return 256ull << 20;
 }
 
