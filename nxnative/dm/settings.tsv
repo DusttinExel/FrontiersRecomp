@@ -348,6 +348,7 @@ DM_VK_SAMP_LOG	bool		debug	live	gfx_vk_exec.c gfx_vk_tex.c	log the next n sample
 DM_VK_SCRATCH_MB	bool		debug	?	gfx_vk_core.c	
 DM_VK_SETSPLIT	bool	0	profile	?	gfx_vk_exec.c	1 = a descriptor set change may split the command buffer
 DM_VK_SHADERS	str		app	?	gfx_vk_shader.c	the shader bundle (shaders.dmsv); default: the files folder's
+DM_VK_STRIP_UV_NAN	bool	1	profile	start	gfx_vk_shader.c	strip Ryujinx OpIsNan+OpSelect(0,uv) guards before OpImage* texture samples to unlock Mali V2T and cut ALU (0 = keep)
 DM_VK_SHOT	str		debug	start	gfx_vk_present.c	headless runs: save those presents (`DM_VK_SHOT_DIR`)
 DM_VK_SHOTS	bool		debug	live	gfx_vk_present.c	save each of the next N presented frames as `frame_<n>.ppm` in the files folder (logs "frame shots: presents a to b")
 DM_VK_SHOT_DIR	str		debug	?	gfx_vk_present.c	

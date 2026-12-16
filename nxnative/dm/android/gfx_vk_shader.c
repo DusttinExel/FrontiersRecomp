@@ -738,6 +738,129 @@ cleanup:
     return w;
 }
 
+// Ryujinx's Maxwell translator inserts an OpIsNan + OpSelect(b, 0.0, uv) guard before nearly every OpImageSample* /
+// OpImageFetch* instruction (112k+ across SXSG). Stripping guards whose select result feeds ONLY OpImage* coordinates
+// eliminates redundant scalar compares/selects per texture fetch and unlocks Arm Mali's hardware V2T Varying-to-Texture path.
+static uint32_t *spv_strip_uv_nan_guard(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_STRIP_UV_NAN"); on = !(e && !strcmp(e, "0")); }
+    uint32_t nw = *nw_io;
+    if (!on || !w || nw < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t bound = w[3];
+    // flags: 1=f32 type, 2=f32 vector type, 4=all-zero f32/fvec constant, 8=has OpDecorate/OpName, 16=non-coord use, 32=strip select, 64=strip isnan
+    uint8_t *flags = calloc(bound, 1);
+    uint32_t *src_id = calloc(bound, sizeof(uint32_t));
+    uint32_t *cond_id = calloc(bound, sizeof(uint32_t));
+    uint32_t *def_pos = calloc(bound, sizeof(uint32_t));
+    uint32_t *use_cnt = calloc(bound, sizeof(uint32_t));
+    if (!flags || !src_id || !cond_id || !def_pos || !use_cnt) goto cleanup;
+
+    // Pass 1: collect zero constants, named/decorated IDs, OpIsNan and matching OpSelect(isnan, 0, uv) candidates.
+    int in_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (op == 54) in_fn = 1;
+        else if (!in_fn) {
+            if (op == 22 && wc >= 3 && w[i + 1] < bound) flags[w[i + 1]] |= 1u;
+            else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 2]] & 1u)) flags[w[i + 1]] |= 2u;
+            else if (op == 43 && wc == 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 1u) && w[i + 3] == 0u) flags[w[i + 2]] |= 4u;
+            else if (op == 46 && wc == 3 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 3u)) flags[w[i + 2]] |= 4u;
+            else if (op == 44 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 2u)) {
+                int all_z = 1;
+                for (uint32_t k = 3; k < wc; k++) if (w[i + k] >= bound || !(flags[w[i + k]] & 4u)) { all_z = 0; break; }
+                if (all_z) flags[w[i + 2]] |= 4u;
+            } else if ((op == 5 || op == 6 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633) && wc >= 2 && w[i + 1] < bound) {
+                flags[w[i + 1]] |= 8u;
+                if (op == 332) for (uint32_t k = 3; k < wc; k++) if (w[i + k] < bound) flags[w[i + k]] |= 8u;
+            }
+        } else {
+            if (op == 156 && wc == 4 && w[i + 2] < bound && w[i + 3] < bound) {
+                uint32_t id = w[i + 2];
+                src_id[id] = w[i + 3];
+                def_pos[id] = i;
+            } else if (op == 169 && wc == 6 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound && w[i + 5] < bound) {
+                uint32_t id = w[i + 2], c = w[i + 3], o1 = w[i + 4], o2 = w[i + 5];
+                if (def_pos[c] && src_id[c] && (flags[o1] & 4u) && o2 == src_id[c]) {
+                    cond_id[id] = c;
+                    src_id[id] = o2;
+                    def_pos[id] = i;
+                }
+            }
+        }
+        i += wc;
+    }
+
+    // Pass 2: count all SSA operand uses inside functions and mark any non-OpImage*-coordinate use of candidates.
+    in_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (op == 54) in_fn = 1;
+        else if (in_fn && op != 8 && op != 317) {
+            if (op >= 87 && op <= 97 && wc >= 5) {
+                for (uint32_t k = 3; k < wc; k++) {
+                    if (k == 5) continue; // ImageOperands literal bitmask
+                    uint32_t id = w[i + k];
+                    if (id >= bound) continue;
+                    use_cnt[id]++;
+                    if (k != 4) flags[id] |= 16u;
+                }
+            } else {
+                uint32_t lo = 1u, hi = wc;
+                if (op == 12) lo = 5u;
+                else if (op == 79 || op == 82) hi = wc >= 5u ? 5u : wc;
+                else if (op == 81) hi = wc >= 4u ? 4u : wc;
+                else if (op == 246 || op == 247) hi = 0u;
+                for (uint32_t k = lo; k < hi; k++) {
+                    uint32_t id = w[i + k];
+                    if (id >= bound) continue;
+                    if (k == 2u && def_pos[id] == i) continue;
+                    use_cnt[id]++;
+                    flags[id] |= 16u;
+                }
+            }
+        }
+        i += wc;
+    }
+
+    uint32_t n_strip = 0;
+    for (uint32_t id = 1; id < bound; id++) {
+        uint32_t c = cond_id[id];
+        if (!c || !def_pos[id] || (flags[id] & 24u) || use_cnt[id] == 0u) continue;
+        if (!def_pos[c] || (flags[c] & 8u) || use_cnt[c] != 1u) continue;
+        flags[id] |= 32u;
+        flags[c] |= 64u;
+        n_strip++;
+    }
+    if (!n_strip) goto cleanup;
+
+    // Pass 3: replace coordinate operand on OpImage* and compact out dead OpIsNan + OpSelect pairs in-place.
+    uint32_t out = 5u;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if ((op == 156 && wc == 4 && w[i + 2] < bound && (flags[w[i + 2]] & 64u) && def_pos[w[i + 2]] == i) ||
+            (op == 169 && wc == 6 && w[i + 2] < bound && (flags[w[i + 2]] & 32u) && def_pos[w[i + 2]] == i)) {
+            i += wc;
+            continue;
+        }
+        if (out != i) memmove(&w[out], &w[i], wc * sizeof(uint32_t));
+        if (op >= 87 && op <= 97 && wc >= 5) {
+            uint32_t uv = w[out + 4];
+            if (uv < bound && (flags[uv] & 32u)) w[out + 4] = src_id[uv];
+        }
+        out += wc;
+        i += wc;
+    }
+    *nw_io = out;
+    { static int logged; if (logged++ < 16) VKLOG("spv_strip_uv_nan: shader %016llx stripped %u UV NaN guard(s)", (unsigned long long)key, n_strip); }
+
+cleanup:
+    free(flags); free(src_id); free(cond_id); free(def_pos); free(use_cnt);
+    return w;
+}
+
 // Sonic X Shadow Generations: the 6 ~1 MB HBAO+SSS shaders (258-261 depth samples per 960x540 px) start with a depth-cutoff
 // early return that outputs vec4(1, 1, 1, 1). Forcing that first OpBranchConditional + its 4 OpSelect guards to true lets the
 // driver's compiler fold the 54k-line shader into ~584 bytes (saves 133M+ texture fetches/frame).
@@ -1896,6 +2019,7 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);
     if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);
     w = spv_clamp_fn_array_idx(w, &nw, key);
+    w = spv_strip_uv_nan_guard(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
     else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);

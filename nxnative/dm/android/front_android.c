@@ -383,6 +383,7 @@ static void graphics_diagnostics_start(void) {
         setenv("DM_VK_NARROW_BAR", "0", 1);
         setenv("DM_VK_UBWC", "0", 1);
         setenv("DM_VK_FAST_CLEAR", "0", 1);
+        setenv("DM_VK_STRIP_UV_NAN", "0", 1);
     } else if (m == 4) {
         setenv("DM_VK_NOCULL", "1", 1);
     } else if (m == 5) {
@@ -3121,9 +3122,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           long max_mhz = sxsg_cpu_max_mhz();
           int low_clock = max_mhz > 0 && max_mhz < 2600;
           if (g_program_index == 1) {
-              // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs (incl. Mali-G57),
-              // while flagship SoCs (8 Elite, Dimensity 8400+) keep FP32 for crisp DOF/CoC/velocity passes.
-              setenv("DM_VK_FP16", low_clock ? "1" : "0", 0);
+              // Sonic Generations (HE1 forward renderer): relax fragment math to FP16 on mid/low SoCs and all Arm Mali GPUs
+              // (incl. Mali-G720 for 2x Valhall ALU & lower register pressure), while flagship Adreno keeps FP32.
+              setenv("DM_VK_FP16", (low_clock || is_mali_device()) ? "1" : "0", 0);
               // Sonic Generations: 15-worker-thread engine + 2-texture NVN swapchain.
               // Short spin handoff on flagship SoCs avoids futex stalls without overheating; mid/low SoCs sleep at once.
               setenv("DM_SVC_SPIN", low_clock ? "0" : "1", 0);
