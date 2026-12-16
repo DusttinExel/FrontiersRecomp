@@ -57,8 +57,8 @@ void front_screen_match(int fps) { (void)fps; }
 
 // ---------------- the app ----------------
 static ANativeActivity *g_act;
-static jmethodID g_audio_menu_method, g_driver_picker_method, g_update_picker_method, g_dlc_picker_method, g_lsfg_picker_method;
-static _Atomic int g_dlc_installed_count;
+static jmethodID g_audio_menu_method, g_driver_picker_method, g_update_picker_method, g_dlc_picker_method, g_lsfg_picker_method, g_mods_picker_method;
+static _Atomic int g_dlc_installed_count, g_mods_active_count;
 void dm_overlay_redraw(void);
 static void menu_call_activity_void(jmethodID mid, const char *what) {
     if (!g_act || !g_act->vm || !g_act->clazz || !mid) return;
@@ -84,6 +84,16 @@ JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnLsfgImported(JNIEnv *e
     if (!err || !*err) { extern void vk_fg_dll_imported(void); vk_fg_dll_imported(); }
     if (err) (*env)->ReleaseStringUTFChars(env, jerr, err);
     dm_overlay_redraw();
+}
+JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnModsChanged(JNIEnv *env, jclass cls, jint count) {
+    (void)env; (void)cls;
+    if (count >= 0) atomic_store(&g_mods_active_count, count);
+    dm_overlay_redraw();
+}
+void dm_menu_mods_label(char *out, int cap) {
+    int c = atomic_load(&g_mods_active_count);
+    if (c > 0) snprintf(out, (size_t)cap, "%d active", c);
+    else snprintf(out, (size_t)cap, "Manage");
 }
 void dm_menu_dlc_label(char *out, int cap) {
     int c = atomic_load(&g_dlc_installed_count);
@@ -341,6 +351,40 @@ static const char *const LAYOUT_NAMES[2] = {"tablet", "phone"};
 static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp(OV_LAYOUTS[0][i].name, n)) return i; return -1; }
 int dm_opmode(void);   // hle_oe.c: the operation mode selected independently of internal resolution
 static _Atomic int g_target_fps, g_graphics_diagnostics;
+static _Atomic int g_set_quality;
+static _Atomic int g_v_shadows, g_v_bloom, g_v_refl, g_v_fog, g_v_tex, g_v_aniso, g_v_fp16, g_vis_ver;
+static void visual_settings_apply(int apply_live) {
+    int sh = atomic_load(&g_v_shadows), bl = atomic_load(&g_v_bloom), rf = atomic_load(&g_v_refl), fg = atomic_load(&g_v_fog);
+    int tx = atomic_load(&g_v_tex), af = atomic_load(&g_v_aniso), fp = atomic_load(&g_v_fp16);
+    if (sh == 0) unsetenv("DM_SXS_SHADOWS"); else setenv("DM_SXS_SHADOWS", sh == 1 ? "0" : sh == 2 ? "1" : "2", 1);
+    if (bl == 0) unsetenv("DM_SXS_BLOOM");   else setenv("DM_SXS_BLOOM", bl == 1 ? "0" : "1", 1);
+    if (rf == 0) unsetenv("DM_SXS_REFL");    else setenv("DM_SXS_REFL", rf == 1 ? "0" : "1", 1);
+    if (fg == 0) unsetenv("DM_SXS_FOG");     else setenv("DM_SXS_FOG", fg == 1 ? "0" : "1", 1);
+    if (!apply_live) {
+        if (tx > 0) setenv("DM_VK_BC_CPU_HALF", tx == 1 ? "1" : "0", 1);
+        if (af > 0) setenv("DM_VK_AF", af == 1 ? "1" : af == 2 ? "2" : af == 3 ? "4" : "8", 1);
+        if (fp > 0) setenv("DM_VK_FP16", fp == 1 ? "0" : fp == 2 ? "1" : "2", 1);
+    } else {
+        dm_game_quality_patch(atomic_load(&g_set_quality));
+    }
+}
+void dm_menu_visual_label(int item, char *out, int cap) {
+    if (cap <= 0) return;
+    static const char *const sh_n[4] = {"Auto", "Off", "512", "1024"};
+    static const char *const on_n[3] = {"Auto", "Off", "On"};
+    static const char *const tx_n[3] = {"Auto", "Half", "Full"};
+    static const char *const af_n[5] = {"Auto", "Off", "2x", "4x", "8x"};
+    static const char *const fp_n[4] = {"Auto", "Off", "Safe", "Full"};
+    const char *s = "Auto";
+    if (item == OVM_V_SHADOWS) { int v = atomic_load(&g_v_shadows); s = sh_n[(v >= 0 && v < 4) ? v : 0]; }
+    else if (item == OVM_V_BLOOM) { int v = atomic_load(&g_v_bloom); s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_REFL)  { int v = atomic_load(&g_v_refl);  s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_FOG)   { int v = atomic_load(&g_v_fog);   s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_TEX)   { int v = atomic_load(&g_v_tex);   s = tx_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_ANISO) { int v = atomic_load(&g_v_aniso); s = af_n[(v >= 0 && v < 5) ? v : 0]; }
+    else if (item == OVM_V_FP16)  { int v = atomic_load(&g_v_fp16);  s = fp_n[(v >= 0 && v < 4) ? v : 0]; }
+    snprintf(out, (size_t)cap, "%s", s);
+}
 enum { DIAG_MODE_COUNT = 6 };
 static const char *const DIAG_MODE_NAMES[DIAG_MODE_COUNT] = {
     "Off", "Timing", "Flat VS", "DynRP+Raw", "NoCull", "NoZeroCopy"
@@ -807,6 +851,13 @@ static void settings_load(void) {
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, (v >= 0 && v <= 2) ? v : (v != 0));
         else if (sscanf(line, "scheme=%d", &v) == 1) atomic_store(&g_set_scheme, v % 3);
+        else if (sscanf(line, "v_shadows=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_shadows, v);
+        else if (sscanf(line, "v_bloom=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_bloom, v);
+        else if (sscanf(line, "v_refl=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_refl, v);
+        else if (sscanf(line, "v_fog=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_fog, v);
+        else if (sscanf(line, "v_tex=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_tex, v);
+        else if (sscanf(line, "v_aniso=%d", &v) == 1 && v >= 0 && v < 5) atomic_store(&g_v_aniso, v);
+        else if (sscanf(line, "v_fp16=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_fp16, v);
         else if (!strncmp(line, "ui=", 3)) {   // ui=<layout>,<control>,<x>,<y>,<size>[,<hidden>]: x, y in 1/10000 of the window (-1 the layout's place), size in 1/1000
             char lay[16], name[32]; int x, y, z, hid = 0, l, i;
             if (sscanf(line + 3, "%15[^,],%31[^,],%d,%d,%d,%d", lay, name, &x, &y, &z, &hid) < 5 || (i = ctl_named(name)) < 0) continue;
@@ -833,6 +884,7 @@ static void settings_load(void) {
     driver_scan_all();
     graphics_fsr_init(fsr_setting);
     graphics_quality_init(graphics_setting >= 0 ? graphics_setting : legacy_quality >= 0 ? (legacy_quality ? 1 : 2) : -1);
+    visual_settings_apply(0);
     graphics_settings_apply();
     }
     {
@@ -890,6 +942,9 @@ static void settings_save(void) {
     if (target) fprintf(f, "target_fps=%d\n", TARGET_FPS[target]);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "scheme=%d\n", atomic_load(&g_set_scheme));
+    fprintf(f, "v_shadows=%d\nv_bloom=%d\nv_refl=%d\nv_fog=%d\nv_tex=%d\nv_aniso=%d\nv_fp16=%d\n",
+            atomic_load(&g_v_shadows), atomic_load(&g_v_bloom), atomic_load(&g_v_refl), atomic_load(&g_v_fog),
+            atomic_load(&g_v_tex), atomic_load(&g_v_aniso), atomic_load(&g_v_fp16));
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
         _Atomic int *c = g_cust[0][l][i]; int x = atomic_load(&c[0]), y = atomic_load(&c[1]), z = atomic_load(&c[2]), hid = atomic_load(&c[3]);
         if ((x && y) || z || hid) fprintf(f, "ui=%s,%s,%d,%d,%d,%d\n", LAYOUT_NAMES[l], OV_LAYOUTS[0][i].name, x && y ? x - 1 : -1, x && y ? y - 1 : -1, z ? z : 1000, hid);
@@ -1793,7 +1848,7 @@ int dm_menu_state(void) {
     if (atomic_load(&g_sp_on)) return OVS_ST | (atomic_load(&g_sp_hi) + 1) << 4 | (atomic_load(&g_sp_ver) & 255) << 20;
     int tab = atomic_load(&g_menu_tab);
     return atomic_load(&g_set_overlay) | atomic_load(&g_set_rumble) << 1 | (dm_opmode() != 0) << 2 | atomic_load(&g_set_fps) << 3 | (atomic_load(&g_menu_hi) + 1) << 4 |
-           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) | ((atomic_load(&g_drv_ver) & 7) << 13) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | (atomic_load(&g_adrenotools_present) || atomic_load(&g_turnip_allowed)) << 27 | (atomic_load(&g_graphics_diagnostics) & 1) << OVM_DIAGNOSTICS_BIT) : tab == 1 ? (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24) : 0) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
+           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) | ((atomic_load(&g_drv_ver) & 7) << 13) : tab == 3 ? ((atomic_load(&g_vis_ver) & 127) << 9) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | (atomic_load(&g_adrenotools_present) || atomic_load(&g_turnip_allowed)) << 27 | (atomic_load(&g_graphics_diagnostics) & 1) << OVM_DIAGNOSTICS_BIT) : tab == 1 ? (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24) : 0) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
 }
 int dm_overlay_fps(void) { return atomic_load(&g_set_fps) && !atomic_load(&g_menu); }   // gfx_vk_present.c draws the counter (not while the menu holds the game)
 static void menu_open(int hi) {
@@ -1926,6 +1981,15 @@ static void menu_do(int item) {
     else if (item == OVM_DLC) { menu_call_activity_void(g_dlc_picker_method, "DLC picker"); }
     else if (item == OVM_LSFG) { extern int vk_fg_get_mode(void); extern void vk_fg_set_mode(int); vk_fg_set_mode((vk_fg_get_mode() + 1) % 3); front_sync_display_hz(); settings_save(); }
     else if (item == OVM_LSFG_DLL) { menu_call_activity_void(g_lsfg_picker_method, "Lossless.dll picker"); }
+    else if (item == OVM_MODS) { menu_call_activity_void(g_mods_picker_method, "Mod manager"); }
+    else if (item == OVM_V_SHADOWS) { atomic_store(&g_v_shadows, (atomic_load(&g_v_shadows) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_BLOOM) { atomic_store(&g_v_bloom, (atomic_load(&g_v_bloom) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_REFL)  { atomic_store(&g_v_refl, (atomic_load(&g_v_refl) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_FOG)   { atomic_store(&g_v_fog, (atomic_load(&g_v_fog) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_TEX)   { atomic_store(&g_v_tex, (atomic_load(&g_v_tex) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] texture filter saved (restart required)"); }
+    else if (item == OVM_V_ANISO) { atomic_store(&g_v_aniso, (atomic_load(&g_v_aniso) + 1) % 5); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] anisotropy saved (restart required)"); }
+    else if (item == OVM_V_FP16)  { atomic_store(&g_v_fp16, (atomic_load(&g_v_fp16) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] FP16 shader mode saved (restart required)"); }
+    else if (item == OVM_V_RESET) { atomic_store(&g_v_shadows, 0); atomic_store(&g_v_bloom, 0); atomic_store(&g_v_refl, 0); atomic_store(&g_v_fog, 0); atomic_store(&g_v_tex, 0); atomic_store(&g_v_aniso, 0); atomic_store(&g_v_fp16, 0); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); LOG("[visuals] all visual overrides reset to Auto"); }
     if (item >= 0 && item < OVM_N) dm_haptics_android_tap();
     if (item == OVM_RESUME) menu_close(); else dm_overlay_redraw();
 }
@@ -2971,6 +3035,89 @@ static int front_game_data_root(ANativeActivity *act, char *out, size_t cap) {
     return ok;
 }
 
+static int mod_cmp_str(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static int mod_is_dir(const char *path) {
+    struct stat st;
+    return !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+static void mods_init(const char *root_dir) {
+    if (!root_dir || !*root_dir) return;
+    char mods_dir[600], cfg_path[620];
+    snprintf(mods_dir, sizeof mods_dir, "%s/romfs_mods", root_dir);
+    mkdir(mods_dir, 0755);
+    snprintf(cfg_path, sizeof cfg_path, "%s/mods.txt", mods_dir);
+
+    char *disabled[128]; int ndis = 0;
+    FILE *cf = fopen(cfg_path, "r");
+    if (cf) {
+        char line[512];
+        while (fgets(line, sizeof line, cf)) {
+            char *nl = line + strcspn(line, "\r\n"); *nl = 0;
+            char *eq = strchr(line, '=');
+            if (!eq || line[0] == '#') continue;
+            *eq = 0;
+            if (atoi(eq + 1) == 0 && line[0] && ndis < 128) disabled[ndis++] = strdup(line);
+        }
+        fclose(cf);
+    }
+
+    DIR *d = opendir(mods_dir);
+    if (!d) { for (int i = 0; i < ndis; i++) free(disabled[i]); return; }
+    char *names[128]; int nn = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && nn < 128) {
+        if (de->d_name[0] == '.') continue;
+        char cand[900]; snprintf(cand, sizeof cand, "%s/%s", mods_dir, de->d_name);
+        if (mod_is_dir(cand)) names[nn++] = strdup(de->d_name);
+    }
+    closedir(d);
+    if (nn > 1) qsort(names, (size_t)nn, sizeof names[0], mod_cmp_str);
+
+    char overlay[4096] = "";
+    size_t pos = 0;
+    int active = 0;
+    for (int i = 0; i < nn; i++) {
+        int off = 0;
+        for (int j = 0; j < ndis; j++) if (!strcmp(disabled[j], names[i])) { off = 1; break; }
+        if (off) continue;
+        char base[900], resolved[960];
+        snprintf(base, sizeof base, "%s/%s", mods_dir, names[i]);
+        static const char *const subs[4] = {"romfs", "RomFS", "raw", "image"};
+        strlcpy(resolved, base, sizeof resolved);
+        for (int k = 0; k < 4; k++) {
+            char sub[960]; snprintf(sub, sizeof sub, "%s/%s", base, subs[k]);
+            if (mod_is_dir(sub)) { strlcpy(resolved, sub, sizeof resolved); break; }
+        }
+        size_t rlen = strlen(resolved);
+        if (pos + rlen + 2 < sizeof overlay) {
+            if (pos > 0) overlay[pos++] = ':';
+            memcpy(overlay + pos, resolved, rlen);
+            pos += rlen;
+            overlay[pos] = 0;
+            active++;
+            LOG("[mods] active RomFS mod: %s -> %s", names[i], resolved);
+        }
+    }
+    if (pos > 0) {
+        const char *prev = getenv("DM_ROMFS_OVERLAY");
+        if (prev && *prev) {
+            size_t plen = strlen(prev);
+            if (pos + plen + 2 < sizeof overlay) {
+                overlay[pos++] = ':';
+                memcpy(overlay + pos, prev, plen);
+                pos += plen;
+                overlay[pos] = 0;
+            }
+        }
+        setenv("DM_ROMFS_OVERLAY", overlay, 1);
+        LOG("[mods] %d mod(s) mounted into DM_ROMFS_OVERLAY", active);
+    }
+    atomic_store(&g_mods_active_count, active);
+    for (int i = 0; i < nn; i++) free(names[i]);
+    for (int i = 0; i < ndis; i++) free(disabled[i]);
+}
 __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_t saved_size) {
     (void)saved; (void)saved_size;
     g_act = act;
@@ -2993,6 +3140,8 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_dlc_picker_method = NULL; }
         g_lsfg_picker_method = (*env)->GetMethodID(env, activity_class, "openLsfgPicker", "()V");
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_lsfg_picker_method = NULL; }
+        g_mods_picker_method = (*env)->GetMethodID(env, activity_class, "openModManager", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_mods_picker_method = NULL; }
     }
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
     snprintf(g_internal_dir, sizeof g_internal_dir, "%s", act->internalDataPath ? act->internalDataPath : "");
@@ -3185,6 +3334,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     // the save manager's requests (saves_android.c), before the host mounts the save: an import chosen in the menu or pushed by porter, an export porter asks for
     if (dm_saves_start(g_root)) { LOG("[saves] the request asked the app to end: the game is not started"); g_quit = 1; return; }
     if (!romfs_readable(act, sdk)) { g_quit = 1; return; }   // after the save manager's requests, which need no RomFS
+    mods_init(g_root);
     settings_load(); front_apply_display_mode_ui(act, atomic_load(&g_want_display_hz));
     front_call_game_activity_fps(act, (float)(atomic_load(&g_want_display_hz) > 65 ? 120 : 60));
     graphics_diagnostics_start(); dm_haptics_android_start(act, atomic_load(&g_set_rumble)); dm_lan_android_start(act);

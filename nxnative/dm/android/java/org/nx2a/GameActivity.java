@@ -1,6 +1,8 @@
 package org.nx2a;
 
+import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.content.DialogInterface;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.database.Cursor;
@@ -34,6 +36,7 @@ public class GameActivity extends NativeActivity {
     private static final int REQ_PICK_UPDATE = 2005;
     private static final int REQ_PICK_UPDATE_KEYS = 2006;
     private static final int REQ_PICK_UPDATE_BASE = 2007;
+    private static final int REQ_PICK_MOD_ZIP = 2008;
     private static final long MAX_DRIVER_BYTES = 128L * 1024L * 1024L;
     private final GameKeyboard keyboard = new GameKeyboard(this);
     private volatile Uri pendingUpdateUri;
@@ -41,6 +44,7 @@ public class GameActivity extends NativeActivity {
     private static native void nativeOnDriverImported(String libPath, String displayName, String error);
     private static native void nativeOnDlcInstalled(int count, String error);
     private static native void nativeOnLsfgImported(String path, String error);
+    private static native void nativeOnModsChanged(int count);
 
     /** Called once off the UI thread after native log rotation. */
     public String previousGameExit(int pid, long startedMs) {
@@ -238,6 +242,164 @@ public class GameActivity extends NativeActivity {
         });
     }
 
+    public void openModManager() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                final File root = GameStorage.selected(GameActivity.this);
+                if (root == null) { showToast("Game storage unavailable"); return; }
+                final File modsDir = new File(root, "romfs_mods");
+                if (!modsDir.exists()) modsDir.mkdirs();
+                final File cfgFile = new File(modsDir, "mods.txt");
+
+                final java.util.Map<String, Boolean> cfgMap = new java.util.HashMap<String, Boolean>();
+                if (cfgFile.isFile()) {
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(new FileInputStream(cfgFile), StandardCharsets.UTF_8))) {
+                        String ln;
+                        while ((ln = br.readLine()) != null) {
+                            int eq = ln.indexOf('=');
+                            if (eq <= 0 || ln.startsWith("#")) continue;
+                            String k = ln.substring(0, eq).trim();
+                            String v = ln.substring(eq + 1).trim();
+                            cfgMap.put(k, !"0".equals(v));
+                        }
+                    } catch (IOException ignored) {}
+                }
+
+                File[] kids = modsDir.listFiles();
+                final List<String> namesList = new ArrayList<String>();
+                if (kids != null) {
+                    for (File k : kids) {
+                        if (k.isDirectory() && !k.getName().startsWith(".")) namesList.add(k.getName());
+                    }
+                }
+                java.util.Collections.sort(namesList, String.CASE_INSENSITIVE_ORDER);
+
+                AlertDialog.Builder b = new AlertDialog.Builder(GameActivity.this);
+                b.setTitle("RomFS Mods (restart to apply)");
+                final String[] names = namesList.toArray(new String[0]);
+                final boolean[] checked = new boolean[names.length];
+                for (int i = 0; i < names.length; i++) {
+                    Boolean en = cfgMap.get(names[i]);
+                    checked[i] = (en == null) || en.booleanValue();
+                }
+
+                if (names.length == 0) {
+                    b.setMessage("No mods found.\n\nImport a .zip mod or copy mod folders into:\n" + modsDir.getAbsolutePath());
+                } else {
+                    b.setMultiChoiceItems(names, checked, new DialogInterface.OnMultiChoiceClickListener() {
+                        @Override public void onClick(DialogInterface d, int which, boolean isChecked) {
+                            checked[which] = isChecked;
+                        }
+                    });
+                    b.setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int which) {
+                            saveModsConfig(modsDir, names, checked);
+                            showToast("Mods saved (restart to apply)");
+                        }
+                    });
+                }
+                b.setNeutralButton("Import .zip", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        try {
+                            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            intent.addCategory(Intent.CATEGORY_OPENABLE);
+                            intent.setType("*/*");
+                            startActivityForResult(intent, REQ_PICK_MOD_ZIP);
+                        } catch (RuntimeException e) {
+                            showToast("Could not open file picker");
+                        }
+                    }
+                });
+                b.setNegativeButton("Close", null);
+                try { b.show(); } catch (RuntimeException ignored) {}
+            }
+        });
+    }
+
+    private void saveModsConfig(File modsDir, String[] names, boolean[] checked) {
+        int active = 0;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < names.length; i++) {
+            if (checked[i]) active++;
+            sb.append(names[i]).append('=').append(checked[i] ? '1' : '0').append('\n');
+        }
+        try (FileOutputStream fos = new FileOutputStream(new File(modsDir, "mods.txt"))) {
+            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            showToast("Failed to save mods.txt");
+            return;
+        }
+        try { nativeOnModsChanged(active); } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    private void importModZipUri(Uri uri) {
+        File root = GameStorage.selected(this);
+        if (root == null) { showToast("Game storage unavailable"); return; }
+        File modsDir = new File(root, "romfs_mods");
+        if (!modsDir.exists()) modsDir.mkdirs();
+        String origName = queryDisplayName(uri);
+        String base = sanitizeId(origName != null && !origName.isEmpty() ? origName : "mod");
+        if (base.toLowerCase(Locale.US).endsWith("_zip")) base = base.substring(0, base.length() - 4);
+        if (base.isEmpty()) base = "mod_" + System.currentTimeMillis();
+
+        File stageDir = new File(modsDir, ".tmp_" + System.currentTimeMillis());
+        if (!stageDir.mkdirs()) { showToast("Cannot create temp mod directory"); return; }
+        try (InputStream raw = getContentResolver().openInputStream(uri);
+             ZipInputStream zin = raw != null ? new ZipInputStream(raw) : null) {
+            if (zin == null) throw new IOException("Cannot open .zip");
+            String stageCanon = stageDir.getCanonicalPath() + File.separator;
+            byte[] buf = new byte[32768];
+            int files = 0;
+            ZipEntry ze;
+            while ((ze = zin.getNextEntry()) != null) {
+                String entryName = ze.getName().replace('\\', '/');
+                while (entryName.startsWith("/")) entryName = entryName.substring(1);
+                if (entryName.isEmpty() || entryName.startsWith("__MACOSX/")) { zin.closeEntry(); continue; }
+                File out = new File(stageDir, entryName);
+                String outCanon = out.getCanonicalPath();
+                if (!outCanon.startsWith(stageCanon)) throw new IOException("Unsafe zip entry: " + entryName);
+                if (ze.isDirectory()) {
+                    out.mkdirs();
+                } else {
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = zin.read(buf)) >= 0) fos.write(buf, 0, n);
+                    }
+                    files++;
+                }
+                zin.closeEntry();
+            }
+            if (files == 0) throw new IOException("No files in .zip archive");
+            // Unwrap a single outer wrapper directory unless it is already romfs/raw/image.
+            File[] top = stageDir.listFiles();
+            File contentSrc = stageDir;
+            if (top != null && top.length == 1 && top[0].isDirectory()) {
+                String nm = top[0].getName().toLowerCase(Locale.US);
+                if (!"romfs".equals(nm) && !"raw".equals(nm) && !"image".equals(nm)) {
+                    contentSrc = top[0];
+                }
+            }
+            File finalDir = new File(modsDir, base);
+            deleteRecursive(finalDir);
+            if (!contentSrc.renameTo(finalDir)) {
+                throw new IOException("Could not finalize mod directory");
+            }
+            if (contentSrc != stageDir) deleteRecursive(stageDir);
+            stageDir = null;
+            showToast("Mod imported: " + base);
+            openModManager();
+        } catch (Exception e) {
+            String msg = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : "Mod import failed";
+            android.util.Log.e("NX2A", "Mod import failed", e);
+            showToast("Mod import failed: " + msg);
+        } finally {
+            if (stageDir != null) deleteRecursive(stageDir);
+        }
+    }
+
     public void openLsfgPicker() {
         runOnUiThread(new Runnable() {
             @Override public void run() {
@@ -280,6 +442,10 @@ public class GameActivity extends NativeActivity {
             new Thread(new Runnable() {
                 @Override public void run() { importLsfgDllUri(uri); }
             }, "lsfg-import").start();
+        } else if (requestCode == REQ_PICK_MOD_ZIP) {
+            new Thread(new Runnable() {
+                @Override public void run() { importModZipUri(uri); }
+            }, "mod-import").start();
         } else if (requestCode == REQ_PICK_UPDATE_KEYS) {
             new Thread(new Runnable() {
                 @Override public void run() {

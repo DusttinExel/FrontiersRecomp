@@ -1532,6 +1532,11 @@ static VkSampler make_sampler_ex(const samp_par *p, int unclamped) {
         float cap = vk_is_mali_low() ? 2.0f : 4.0f;
         if (ci.maxAnisotropy > cap) ci.maxAnisotropy = cap;
     }
+    { const char *af = getenv("DM_VK_AF");
+      if (af && *af && strcmp(af, "auto")) {
+          float cap = fminf(V.max_aniso, fmaxf(1.0f, strtof(af, NULL)));
+          if (ci.maxAnisotropy > cap) ci.maxAnisotropy = cap;
+      } }
     ci.anisotropyEnable = ci.maxAnisotropy > 1;
     ci.compareEnable = p->cmp_mode == 1; ci.compareOp = cmp_op(p->cmp_func);
     ci.minLod = p->minf >= 2 ? fmaxf(0, p->lod_min) : 0;

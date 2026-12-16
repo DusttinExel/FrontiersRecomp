@@ -569,8 +569,8 @@ static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, in
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
 // its height, about 2.7 mm on a 6.7" phone and 3.6 mm on the 8.8" tablet) and smaller only when the widest row would not fit beside its control
-static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
-static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select"};   // the rows that are a button: its word
+static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_MODS] = "RomFS Mods (restart)", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_V_SHADOWS] = "Shadows", [OVM_V_BLOOM] = "Bloom", [OVM_V_REFL] = "Reflections & AO", [OVM_V_FOG] = "Fog & Decals", [OVM_V_TEX] = "Textures (restart)", [OVM_V_ANISO] = "Anisotropy (restart)", [OVM_V_FP16] = "FP16 shaders (restart)", [OVM_V_RESET] = "Visual overrides", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
+static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select", [OVM_MODS] = "Manage", [OVM_V_RESET] = "Reset"};   // the rows that are a button: its word
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
 static const char *const OVM_DRIVERS[2] = {"System", "Turnip"};
@@ -583,6 +583,8 @@ __attribute__((weak)) void dm_menu_dlc_label(char *out, int cap) { snprintf(out,
 __attribute__((weak)) void dm_menu_lsfg_label(char *out, int cap) { snprintf(out, (size_t)cap, "Off"); }
 __attribute__((weak)) void dm_menu_lsfg_dll_label(char *out, int cap) { snprintf(out, (size_t)cap, "Select"); }
 __attribute__((weak)) void dm_menu_pad_label(char *out, int cap) { snprintf(out, (size_t)cap, "Nintendo"); }
+__attribute__((weak)) void dm_menu_visual_label(int item, char *out, int cap) { (void)item; snprintf(out, (size_t)cap, "Auto"); }
+__attribute__((weak)) void dm_menu_mods_label(char *out, int cap) { snprintf(out, (size_t)cap, "Manage"); }
 static void ov_menu_panel(const ov_canvas *cv, int st) {
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
     float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f;
@@ -674,6 +676,14 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             cv_button_s(cv, b, v, 0, 0, is);
         } else if (it == OVM_LSFG_DLL) {
             char v[32]; dm_menu_lsfg_dll_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it == OVM_MODS) {
+            char v[32]; dm_menu_mods_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it >= OVM_V_SHADOWS && it <= OVM_V_FP16) {
+            char v[32]; dm_menu_visual_label(it, v, (int)sizeof v);
             float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, v, 0, 0, is);
         } else if (OVM_BUTTONS[it]) {   // a button
