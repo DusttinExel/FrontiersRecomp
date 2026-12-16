@@ -169,15 +169,25 @@ static int rot_setup(void) {
 }
 static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkDescriptorPool pool;
-    VkDescriptorSet set[8]; VkSampler samp; VkPipeline pipe[3]; VkFormat pfmt;
+    VkDescriptorSet set[9]; VkSampler samp; VkPipeline pipe[4]; VkFormat pfmt;
     VkRenderPass rp[2]; VkFormat rp_fmt;
     VkFramebuffer fb[8]; VkImageView fbview[8]; VkExtent2D fbext[8];
+    VkImage mid_img; VkDeviceMemory mid_mem; VkImageView mid_view; VkFramebuffer mid_fb;
+    VkExtent2D mid_ext; VkFormat mid_fmt;
 } g_cas;
+static void cas_mid_drop(void) {
+    if (g_cas.mid_fb) { vkDestroyFramebuffer(V.dev, g_cas.mid_fb, NULL); g_cas.mid_fb = VK_NULL_HANDLE; }
+    if (g_cas.mid_view) { vkDestroyImageView(V.dev, g_cas.mid_view, NULL); g_cas.mid_view = VK_NULL_HANDLE; }
+    if (g_cas.mid_img) { vkDestroyImage(V.dev, g_cas.mid_img, NULL); g_cas.mid_img = VK_NULL_HANDLE; }
+    if (g_cas.mid_mem) { vkFreeMemory(V.dev, g_cas.mid_mem, NULL); g_cas.mid_mem = VK_NULL_HANDLE; }
+    g_cas.mid_ext = (VkExtent2D){0, 0}; g_cas.mid_fmt = VK_FORMAT_UNDEFINED;
+}
 static void cas_fb_drop(void) {
     for (int i = 0; i < 8; i++) {
         if (g_cas.fb[i]) vkDestroyFramebuffer(V.dev, g_cas.fb[i], NULL);
         g_cas.fb[i] = VK_NULL_HANDLE; g_cas.fbview[i] = VK_NULL_HANDLE; g_cas.fbext[i] = (VkExtent2D){0, 0};
     }
+    cas_mid_drop();
 }
 static VkRenderPass cas_rp(int clear) {
     int idx = clear ? 1 : 0;
@@ -278,22 +288,22 @@ static int cas_setup(void) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
         VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20 * sizeof(float)};
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
-        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 8, 1, &ps};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 9, 1, &ps};
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, NULL, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
         VkResult r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_cas.dsl);
         VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_cas.dsl, 1, &pr};
         if (!r) r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_cas.layout);
         if (!r) r = vkCreateDescriptorPool(V.dev, &pi, NULL, &g_cas.pool);
-        VkDescriptorSetLayout layouts[8]; for (int i = 0; i < 8; i++) layouts[i] = g_cas.dsl;
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_cas.pool, 8, layouts};
+        VkDescriptorSetLayout layouts[9]; for (int i = 0; i < 9; i++) layouts[i] = g_cas.dsl;
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_cas.pool, 9, layouts};
         if (!r) r = vkAllocateDescriptorSets(V.dev, &ai, g_cas.set);
         if (!r) r = vkCreateSampler(V.dev, &si, NULL, &g_cas.samp);
         if (r) { VKRED_ONCE(113, "present CAS: descriptor/sampler init failed (%d); falling back to blit", r); return 0; }
     }
     if (g_cas.pfmt != g_sfmt) {
-        for (int m = 0; m < 3; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
+        for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
         VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
         VkShaderModuleCreateInfo vc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof cas_vert_spv, cas_vert_spv};
         VkShaderModuleCreateInfo fc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof cas_frag_spv, cas_frag_spv};
@@ -323,7 +333,7 @@ static int cas_setup(void) {
             return 0;
         }
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, crp ? NULL : &rci, 0, 2, ss, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &cbs, &dy, g_cas.layout, crp};
-        for (int m = 0; m < 3 && !r; m++) {
+        for (int m = 0; m < 4 && !r; m++) {
             spec_val = m;
             vk_pipeline_cache_pipeline_begin();
             r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_cas.pipe[m]);
@@ -333,11 +343,40 @@ static int cas_setup(void) {
         if (vm) vkDestroyShaderModule(V.dev, vm, NULL);
         if (fm) vkDestroyShaderModule(V.dev, fm, NULL);
         if (r) {
-            for (int m = 0; m < 3; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
+            for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
             VKRED_ONCE(114, "present CAS: pipeline for format %d failed (%d); falling back to blit", g_sfmt, r); return 0;
         }
         g_cas.pfmt = g_sfmt;
     }
+    return 1;
+}
+static int cas_mid_ensure(uint32_t w, uint32_t h) {
+    if (!w || !h) return 0;
+    if (g_cas.mid_img && g_cas.mid_ext.width == w && g_cas.mid_ext.height == h && g_cas.mid_fmt == g_sfmt && (V.has_dynrender || g_cas.mid_fb)) return 1;
+    vkDeviceWaitIdle(V.dev);
+    cas_mid_drop();
+    VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, g_sfmt, {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkResult r = vkCreateImage(V.dev, &ic, NULL, &g_cas.mid_img);
+    VkMemoryRequirements rq = {0}; if (!r) vkGetImageMemoryRequirements(V.dev, g_cas.mid_img, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (!r) r = vkAllocateMemory(V.dev, &ai, NULL, &g_cas.mid_mem);
+    if (!r) r = vkBindImageMemory(V.dev, g_cas.mid_img, g_cas.mid_mem, 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, g_cas.mid_img, VK_IMAGE_VIEW_TYPE_2D, g_sfmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!r) r = vkCreateImageView(V.dev, &vi, NULL, &g_cas.mid_view);
+    if (!r && !V.has_dynrender) {
+        VkRenderPass rp = cas_rp(0);
+        if (!rp) r = VK_ERROR_INITIALIZATION_FAILED;
+        else {
+            VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rp, 1, &g_cas.mid_view, w, h, 1};
+            r = vkCreateFramebuffer(V.dev, &fi, NULL, &g_cas.mid_fb);
+        }
+    }
+    if (r) { cas_mid_drop(); return 0; }
+    g_cas.mid_ext = (VkExtent2D){w, h}; g_cas.mid_fmt = g_sfmt;
+    VkDescriptorImageInfo ii = {g_cas.samp, g_cas.mid_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_cas.set[8], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
+    vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
     return 1;
 }
 static int swap_make(void) {
@@ -569,14 +608,14 @@ static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, in
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
 // its height, about 2.7 mm on a 6.7" phone and 3.6 mm on the 8.8" tablet) and smaller only when the widest row would not fit beside its control
-static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_MODS] = "RomFS Mods (restart)", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_V_SHADOWS] = "Shadows", [OVM_V_BLOOM] = "Bloom", [OVM_V_REFL] = "Reflections & AO", [OVM_V_FOG] = "Fog & Decals", [OVM_V_TEX] = "Textures (restart)", [OVM_V_ANISO] = "Anisotropy (restart)", [OVM_V_FP16] = "FP16 shaders (restart)", [OVM_V_RESET] = "Visual overrides", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
+static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_MODS] = "RomFS Mods (restart)", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "Upscaler", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_V_SHADOWS] = "Shadows", [OVM_V_BLOOM] = "Bloom", [OVM_V_SSAO] = "SSAO / Blur", [OVM_V_REFL] = "Reflections", [OVM_V_LIGHTS] = "Local Lights", [OVM_V_FOG] = "Fog & Decals", [OVM_V_TEX] = "Textures (restart)", [OVM_V_ANISO] = "Anisotropy (restart)", [OVM_V_FP16] = "FP16 shaders (restart)", [OVM_V_RESET] = "Visual overrides", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
 static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select", [OVM_MODS] = "Manage", [OVM_V_RESET] = "Reset"};   // the rows that are a button: its word
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
 static const char *const OVM_DRIVERS[2] = {"System", "Turnip"};
 static const char *const OVM_PADS[2] = {"Nintendo", "Xbox"};   // a controller's face buttons (front_android.c pad_labels)
 static const char *const OVM_SCHEMES[3] = {"Auto", "Standard", "Classic"};
-static const char *const OVM_FSR_MODES[3] = {"Off", "Low", "High"};
+static const char *const OVM_FSR_MODES[3] = {"Off", "SGSR", "FSR 1.0"};
 static const char *const OVM_QUALITIES[3] = {"Low", "Medium", "High"};
 __attribute__((weak)) void dm_driver_label(char *out, int cap) { if (cap > 0) out[0] = 0; }
 __attribute__((weak)) void dm_menu_dlc_label(char *out, int cap) { snprintf(out, (size_t)cap, "Install"); }
@@ -593,7 +632,7 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
     for (; is > 1; is--) {   // the widest row: its label, a gap and its control
         float need = 0;
         for (int i = 0; i < OVM_RESUME; i++) {
-            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
+            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("FSR 1.0", is) + 2 * sh : (i >= OVM_V_SHADOWS && i <= OVM_V_FP16) ? cv_text_w("Planar", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
             need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.3f);
         }
         if (need <= rw && cv_text_w("Graphics", is) < rw / OVM_TABS - sh) break;
@@ -1261,10 +1300,14 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
         out_ext = direct_rot ? g_next : g_sext;
         if (!V.has_dynrender && !(cfb = cas_fb(idx, out_view, out_ext))) use_cas = 0;
     }
+    float sharp = cas_sharp();
+    int two_pass_fsr = use_cas && sharp >= 0.65f && !present_is_warm() &&
+                       ((int64_t)dw * 100 > (int64_t)cw * 110 || (int64_t)dh * 100 > (int64_t)ch * 110) &&
+                       cas_mid_ensure((uint32_t)dw, (uint32_t)dh);
     vk_barrier_present(cb, use_cas);   // after everything submitted before on this queue
     if (use_cas && !im->full) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, VK_IMAGE_VIEW_TYPE_2D, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(V.dev, &vi, NULL, &im->full) != VK_SUCCESS) { im->full = VK_NULL_HANDLE; use_cas = 0; }
+        if (vkCreateImageView(V.dev, &vi, NULL, &im->full) != VK_SUCCESS) { im->full = VK_NULL_HANDLE; use_cas = 0; two_pass_fsr = 0; }
     }
     VkImageLayout lay;
     if (use_cas) {
@@ -1273,18 +1316,51 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
             barrier_stage(cb, im->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             im->layout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        barrier_stage(cb, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         VkDescriptorImageInfo ii = {g_cas.samp, im->full, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_cas.set[k], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
         vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
+        float iw = (float)im->w, ih = (float)im->h;
+        float u0 = cx / iw, u1 = (cx + cw) / iw;
+        float v0 = vk_window_bottom_up() ? (cy + ch) / ih : cy / ih;
+        float v1 = vk_window_bottom_up() ? cy / ih : (cy + ch) / ih;
+        float rot_flag = direct_rot ? (g_pre == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1.0f : -1.0f) : 0.0f;
+        if (two_pass_fsr) {
+            // Pass 1 (Pure 12-tap EASU): src -> mid_img at exact display content size (dw x dh).
+            barrier_stage(cb, g_cas.mid_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (V.has_dynrender) {
+                VkRenderingAttachmentInfo mca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, g_cas.mid_view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {{0}}};
+                VkRenderingInfo mri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, g_cas.mid_ext}, 1, 0, 1, &mca, NULL, NULL};
+                vkCmdBeginRendering(cb, &mri);
+            } else {
+                VkRenderPassBeginInfo mrbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, cas_rp(0), g_cas.mid_fb, {{0, 0}, g_cas.mid_ext}, 0, NULL};
+                vkCmdBeginRenderPass(cb, &mrbi, VK_SUBPASS_CONTENTS_INLINE);
+            }
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.pipe[2]);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[k], 0, NULL);
+            VkViewport mvp = {0, 0, (float)g_cas.mid_ext.width, (float)g_cas.mid_ext.height, 0, 1};
+            VkRect2D msc = {{0, 0}, g_cas.mid_ext};
+            vkCmdSetViewport(cb, 0, 1, &mvp); vkCmdSetScissor(cb, 0, 1, &msc);
+            float mpc[20] = {
+                -1.0f, -1.0f, 1.0f, 1.0f,
+                u0, v0, u1 - u0, v1 - v0,
+                iw, ih, 1.0f / iw, 1.0f / ih,
+                (cx + 0.5f) / iw, (cy + 0.5f) / ih, (cx + cw - 0.5f) / iw, (cy + ch - 0.5f) / ih,
+                sharp, 2.0f, 0.0f, 0.0f
+            };
+            vkCmdPushConstants(cb, g_cas.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof mpc, mpc);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            if (V.has_dynrender) vkCmdEndRendering(cb); else vkCmdEndRenderPass(cb);
+            barrier_stage(cb, g_cas.mid_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
+        barrier_stage(cb, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         int borders = (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height);
         VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, out_view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED,
                                         borders ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {.color = {{0, 0, 0, 1}}}};
         VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, out_ext}, 1, 0, 1, &ca, NULL, NULL};
-        float sharp = cas_sharp();
-        int fsr_idx = sharp <= 0.0f ? 0 : (sharp >= 0.65f && !present_is_warm() && cas_want_easu(cw, ch, dw, dh)) ? 2 : 1;
-        float fsr_mode = (float)fsr_idx;
-        float rot_flag = direct_rot ? (g_pre == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1.0f : -1.0f) : 0.0f;
+        int fsr_idx = two_pass_fsr ? 1 : (sharp <= 0.0f ? 0 : (sharp < 0.65f ? 3 : 1));
         if (V.has_dynrender) {
             vkCmdBeginRendering(cb, &ri);
         } else {
@@ -1293,21 +1369,19 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
             vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.pipe[fsr_idx]);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[k], 0, NULL);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[two_pass_fsr ? 8 : k], 0, NULL);
         VkViewport cvp = {0, 0, (float)out_ext.width, (float)out_ext.height, 0, 1};
         VkRect2D csc = {{0, 0}, out_ext};
         vkCmdSetViewport(cb, 0, 1, &cvp); vkCmdSetScissor(cb, 0, 1, &csc);
-        float iw = (float)im->w, ih = (float)im->h;
-        float u0 = cx / iw, u1 = (cx + cw) / iw;
-        float v0 = vk_window_bottom_up() ? (cy + ch) / ih : cy / ih;
-        float v1 = vk_window_bottom_up() ? cy / ih : (cy + ch) / ih;
+        float mw = (float)g_cas.mid_ext.width, mh = (float)g_cas.mid_ext.height;
         float pc[20] = {
             (float)dx / g_sext.width * 2.0f - 1.0f, (float)dy / g_sext.height * 2.0f - 1.0f,
             (float)(dx + dw) / g_sext.width * 2.0f - 1.0f, (float)(dy + dh) / g_sext.height * 2.0f - 1.0f,
-            u0, v0, u1 - u0, v1 - v0,
-            iw, ih, 1.0f / iw, 1.0f / ih,
-            (cx + 0.5f) / iw, (cy + 0.5f) / ih, (cx + cw - 0.5f) / iw, (cy + ch - 0.5f) / ih,
-            sharp, fsr_mode, rot_flag, 0.0f
+            two_pass_fsr ? 0.0f : u0, two_pass_fsr ? 0.0f : v0, two_pass_fsr ? 1.0f : (u1 - u0), two_pass_fsr ? 1.0f : (v1 - v0),
+            two_pass_fsr ? mw : iw, two_pass_fsr ? mh : ih, two_pass_fsr ? (1.0f / mw) : (1.0f / iw), two_pass_fsr ? (1.0f / mh) : (1.0f / ih),
+            two_pass_fsr ? (0.5f / mw) : ((cx + 0.5f) / iw), two_pass_fsr ? (0.5f / mh) : ((cy + 0.5f) / ih),
+            two_pass_fsr ? (1.0f - 0.5f / mw) : ((cx + cw - 0.5f) / iw), two_pass_fsr ? (1.0f - 0.5f / mh) : ((cy + ch - 0.5f) / ih),
+            two_pass_fsr ? 0.78f : sharp, (float)fsr_idx, rot_flag, 0.0f
         };
         vkCmdPushConstants(cb, g_cas.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
         vkCmdDraw(cb, 6, 1, 0, 0);

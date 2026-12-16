@@ -234,7 +234,9 @@ DM_SXS_GBUF_UNORM8	bool	1	profile	start	gfx_vk_shader.c	Sonic X Shadow Generatio
 DM_SXS_QUALITY	int	2	profile	live	front_android.c loader.c	Sonic X Shadow Generations: graphics preset (0 = Low (all 4 shadow jobs off, bloomScale=0, scatter/height-fog/refl/decals/RLR/SSAO/SSSS off), 1 = Medium (512x512x2 shadows, bloom on, RLR/SSAO/SSSS off), 2 = High (stock 1024x1024x4 + all FX); auto-Low on < 2600 MHz SoCs)
 DM_SXS_SHADOWS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect shadow override: -1/auto = follow preset, 0 = Off, 1 = Low (512), 2 = High (1024)
 DM_SXS_BLOOM	int	-1	profile	live	front_android.c loader.c	SXSG per-effect bloom override: -1/auto = follow preset, 0 = Off, 1 = On
-DM_SXS_REFL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect reflections/AO override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SSAO	int	-1	profile	live	front_android.c loader.c	SXSG per-effect SSAO / Sonic Blur override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_REFL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect reflections override: -1/auto = follow preset, 0 = Off, 1 = Planar, 2 = Full
+DM_SXS_LIGHTS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect local point/spot lights override: -1/auto = follow preset, 0 = Off, 1 = On
 DM_SXS_FOG	int	-1	profile	live	front_android.c loader.c	SXSG per-effect fog/decals/clouds override: -1/auto = follow preset, 0 = Off, 1 = On
 DM_VK_AF	float		profile	start	front_android.c gfx_vk_tex.c	Anisotropic filtering cap (auto or 1..16)
 DM_SXS_TILE_SUBGROUP	str	auto	profile	start	gfx_vk_core.c	Auto: require subgroup 64 for Shadow tiled deferred 8x8 compute shaders on Adreno GPUs reporting subgroupSize 128; 0 restores driver choice

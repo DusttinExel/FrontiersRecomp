@@ -352,13 +352,16 @@ static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp
 int dm_opmode(void);   // hle_oe.c: the operation mode selected independently of internal resolution
 static _Atomic int g_target_fps, g_graphics_diagnostics;
 static _Atomic int g_set_quality;
-static _Atomic int g_v_shadows, g_v_bloom, g_v_refl, g_v_fog, g_v_tex, g_v_aniso, g_v_fp16, g_vis_ver;
+static _Atomic int g_v_shadows, g_v_bloom, g_v_ssao, g_v_refl, g_v_lights, g_v_fog, g_v_tex, g_v_aniso, g_v_fp16, g_vis_ver;
 static void visual_settings_apply(int apply_live) {
-    int sh = atomic_load(&g_v_shadows), bl = atomic_load(&g_v_bloom), rf = atomic_load(&g_v_refl), fg = atomic_load(&g_v_fog);
-    int tx = atomic_load(&g_v_tex), af = atomic_load(&g_v_aniso), fp = atomic_load(&g_v_fp16);
+    int sh = atomic_load(&g_v_shadows), bl = atomic_load(&g_v_bloom), ao = atomic_load(&g_v_ssao);
+    int rf = atomic_load(&g_v_refl),    lt = atomic_load(&g_v_lights), fg = atomic_load(&g_v_fog);
+    int tx = atomic_load(&g_v_tex),     af = atomic_load(&g_v_aniso), fp = atomic_load(&g_v_fp16);
     if (sh == 0) unsetenv("DM_SXS_SHADOWS"); else setenv("DM_SXS_SHADOWS", sh == 1 ? "0" : sh == 2 ? "1" : "2", 1);
     if (bl == 0) unsetenv("DM_SXS_BLOOM");   else setenv("DM_SXS_BLOOM", bl == 1 ? "0" : "1", 1);
-    if (rf == 0) unsetenv("DM_SXS_REFL");    else setenv("DM_SXS_REFL", rf == 1 ? "0" : "1", 1);
+    if (ao == 0) unsetenv("DM_SXS_SSAO");    else setenv("DM_SXS_SSAO", ao == 1 ? "0" : "1", 1);
+    if (rf == 0) unsetenv("DM_SXS_REFL");    else setenv("DM_SXS_REFL", rf == 1 ? "0" : rf == 2 ? "1" : "2", 1);
+    if (lt == 0) unsetenv("DM_SXS_LIGHTS");  else setenv("DM_SXS_LIGHTS", lt == 1 ? "0" : "1", 1);
     if (fg == 0) unsetenv("DM_SXS_FOG");     else setenv("DM_SXS_FOG", fg == 1 ? "0" : "1", 1);
     if (!apply_live) {
         if (tx > 0) setenv("DM_VK_BC_CPU_HALF", tx == 1 ? "1" : "0", 1);
@@ -371,18 +374,21 @@ static void visual_settings_apply(int apply_live) {
 void dm_menu_visual_label(int item, char *out, int cap) {
     if (cap <= 0) return;
     static const char *const sh_n[4] = {"Auto", "Off", "512", "1024"};
+    static const char *const rf_n[4] = {"Auto", "Off", "Planar", "Full"};
     static const char *const on_n[3] = {"Auto", "Off", "On"};
     static const char *const tx_n[3] = {"Auto", "Half", "Full"};
     static const char *const af_n[5] = {"Auto", "Off", "2x", "4x", "8x"};
     static const char *const fp_n[4] = {"Auto", "Off", "Safe", "Full"};
     const char *s = "Auto";
     if (item == OVM_V_SHADOWS) { int v = atomic_load(&g_v_shadows); s = sh_n[(v >= 0 && v < 4) ? v : 0]; }
-    else if (item == OVM_V_BLOOM) { int v = atomic_load(&g_v_bloom); s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_REFL)  { int v = atomic_load(&g_v_refl);  s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_FOG)   { int v = atomic_load(&g_v_fog);   s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_TEX)   { int v = atomic_load(&g_v_tex);   s = tx_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_ANISO) { int v = atomic_load(&g_v_aniso); s = af_n[(v >= 0 && v < 5) ? v : 0]; }
-    else if (item == OVM_V_FP16)  { int v = atomic_load(&g_v_fp16);  s = fp_n[(v >= 0 && v < 4) ? v : 0]; }
+    else if (item == OVM_V_BLOOM)  { int v = atomic_load(&g_v_bloom);  s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_SSAO)   { int v = atomic_load(&g_v_ssao);   s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_REFL)   { int v = atomic_load(&g_v_refl);   s = rf_n[(v >= 0 && v < 4) ? v : 0]; }
+    else if (item == OVM_V_LIGHTS) { int v = atomic_load(&g_v_lights); s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_FOG)    { int v = atomic_load(&g_v_fog);    s = on_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_TEX)    { int v = atomic_load(&g_v_tex);    s = tx_n[(v >= 0 && v < 3) ? v : 0]; }
+    else if (item == OVM_V_ANISO)  { int v = atomic_load(&g_v_aniso);  s = af_n[(v >= 0 && v < 5) ? v : 0]; }
+    else if (item == OVM_V_FP16)   { int v = atomic_load(&g_v_fp16);   s = fp_n[(v >= 0 && v < 4) ? v : 0]; }
     snprintf(out, (size_t)cap, "%s", s);
 }
 enum { DIAG_MODE_COUNT = 6 };
@@ -713,7 +719,7 @@ static void graphics_fsr_apply(int mode) {
     atomic_store(&g_set_fsr, m);
     setenv("DM_VK_CAS", "1", 1);
     setenv("DM_VK_CAS_SHARP", FSR_SHARP_VALUES[m], 1);
-    LOG("[graphics] FSR sharpening %s (DM_VK_CAS_SHARP=%s)", m == 0 ? "Off" : m == 1 ? "Low" : "High", FSR_SHARP_VALUES[m]);
+    LOG("[graphics] upscaler %s (DM_VK_CAS_SHARP=%s)", m == 0 ? "Off" : m == 1 ? "SGSR" : "FSR 1.0", FSR_SHARP_VALUES[m]);
 }
 static void graphics_fsr_init(int fsr_setting) {
     const char *env_cas = getenv("DM_VK_CAS");
@@ -853,7 +859,9 @@ static void settings_load(void) {
         else if (sscanf(line, "scheme=%d", &v) == 1) atomic_store(&g_set_scheme, v % 3);
         else if (sscanf(line, "v_shadows=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_shadows, v);
         else if (sscanf(line, "v_bloom=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_bloom, v);
-        else if (sscanf(line, "v_refl=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_refl, v);
+        else if (sscanf(line, "v_ssao=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_ssao, v);
+        else if (sscanf(line, "v_refl=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_refl, v);
+        else if (sscanf(line, "v_lights=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_lights, v);
         else if (sscanf(line, "v_fog=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_fog, v);
         else if (sscanf(line, "v_tex=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_tex, v);
         else if (sscanf(line, "v_aniso=%d", &v) == 1 && v >= 0 && v < 5) atomic_store(&g_v_aniso, v);
@@ -942,9 +950,9 @@ static void settings_save(void) {
     if (target) fprintf(f, "target_fps=%d\n", TARGET_FPS[target]);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "scheme=%d\n", atomic_load(&g_set_scheme));
-    fprintf(f, "v_shadows=%d\nv_bloom=%d\nv_refl=%d\nv_fog=%d\nv_tex=%d\nv_aniso=%d\nv_fp16=%d\n",
-            atomic_load(&g_v_shadows), atomic_load(&g_v_bloom), atomic_load(&g_v_refl), atomic_load(&g_v_fog),
-            atomic_load(&g_v_tex), atomic_load(&g_v_aniso), atomic_load(&g_v_fp16));
+    fprintf(f, "v_shadows=%d\nv_bloom=%d\nv_ssao=%d\nv_refl=%d\nv_lights=%d\nv_fog=%d\nv_tex=%d\nv_aniso=%d\nv_fp16=%d\n",
+            atomic_load(&g_v_shadows), atomic_load(&g_v_bloom), atomic_load(&g_v_ssao), atomic_load(&g_v_refl),
+            atomic_load(&g_v_lights), atomic_load(&g_v_fog), atomic_load(&g_v_tex), atomic_load(&g_v_aniso), atomic_load(&g_v_fp16));
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
         _Atomic int *c = g_cust[0][l][i]; int x = atomic_load(&c[0]), y = atomic_load(&c[1]), z = atomic_load(&c[2]), hid = atomic_load(&c[3]);
         if ((x && y) || z || hid) fprintf(f, "ui=%s,%s,%d,%d,%d,%d\n", LAYOUT_NAMES[l], OV_LAYOUTS[0][i].name, x && y ? x - 1 : -1, x && y ? y - 1 : -1, z ? z : 1000, hid);
@@ -1983,13 +1991,15 @@ static void menu_do(int item) {
     else if (item == OVM_LSFG_DLL) { menu_call_activity_void(g_lsfg_picker_method, "Lossless.dll picker"); }
     else if (item == OVM_MODS) { menu_call_activity_void(g_mods_picker_method, "Mod manager"); }
     else if (item == OVM_V_SHADOWS) { atomic_store(&g_v_shadows, (atomic_load(&g_v_shadows) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_BLOOM) { atomic_store(&g_v_bloom, (atomic_load(&g_v_bloom) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_REFL)  { atomic_store(&g_v_refl, (atomic_load(&g_v_refl) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_FOG)   { atomic_store(&g_v_fog, (atomic_load(&g_v_fog) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_TEX)   { atomic_store(&g_v_tex, (atomic_load(&g_v_tex) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] texture filter saved (restart required)"); }
-    else if (item == OVM_V_ANISO) { atomic_store(&g_v_aniso, (atomic_load(&g_v_aniso) + 1) % 5); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] anisotropy saved (restart required)"); }
-    else if (item == OVM_V_FP16)  { atomic_store(&g_v_fp16, (atomic_load(&g_v_fp16) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] FP16 shader mode saved (restart required)"); }
-    else if (item == OVM_V_RESET) { atomic_store(&g_v_shadows, 0); atomic_store(&g_v_bloom, 0); atomic_store(&g_v_refl, 0); atomic_store(&g_v_fog, 0); atomic_store(&g_v_tex, 0); atomic_store(&g_v_aniso, 0); atomic_store(&g_v_fp16, 0); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); LOG("[visuals] all visual overrides reset to Auto"); }
+    else if (item == OVM_V_BLOOM)  { atomic_store(&g_v_bloom, (atomic_load(&g_v_bloom) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_SSAO)   { atomic_store(&g_v_ssao, (atomic_load(&g_v_ssao) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_REFL)   { atomic_store(&g_v_refl, (atomic_load(&g_v_refl) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_LIGHTS) { atomic_store(&g_v_lights, (atomic_load(&g_v_lights) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_FOG)    { atomic_store(&g_v_fog, (atomic_load(&g_v_fog) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_TEX)    { atomic_store(&g_v_tex, (atomic_load(&g_v_tex) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] texture filter saved (restart required)"); }
+    else if (item == OVM_V_ANISO)  { atomic_store(&g_v_aniso, (atomic_load(&g_v_aniso) + 1) % 5); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] anisotropy saved (restart required)"); }
+    else if (item == OVM_V_FP16)   { atomic_store(&g_v_fp16, (atomic_load(&g_v_fp16) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] FP16 shader mode saved (restart required)"); }
+    else if (item == OVM_V_RESET)  { atomic_store(&g_v_shadows, 0); atomic_store(&g_v_bloom, 0); atomic_store(&g_v_ssao, 0); atomic_store(&g_v_refl, 0); atomic_store(&g_v_lights, 0); atomic_store(&g_v_fog, 0); atomic_store(&g_v_tex, 0); atomic_store(&g_v_aniso, 0); atomic_store(&g_v_fp16, 0); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); LOG("[visuals] all visual overrides reset to Auto"); }
     if (item >= 0 && item < OVM_N) dm_haptics_android_tap();
     if (item == OVM_RESUME) menu_close(); else dm_overlay_redraw();
 }

@@ -1037,7 +1037,9 @@ void dm_game_quality_patch(int preset) {
     preset = preset < 0 ? 0 : preset > 2 ? 2 : preset;
     int ov_shad = sxs_env_opt("DM_SXS_SHADOWS");
     int ov_bloom = sxs_env_opt("DM_SXS_BLOOM");
+    int ov_ssao = sxs_env_opt("DM_SXS_SSAO");
     int ov_refl = sxs_env_opt("DM_SXS_REFL");
+    int ov_lights = sxs_env_opt("DM_SXS_LIGHTS");
     int ov_fog = sxs_env_opt("DM_SXS_FOG");
     module_t *main = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
@@ -1058,9 +1060,12 @@ void dm_game_quality_patch(int preset) {
     unsigned n = 0;
     if (shadow) {
         int bloom_on = ov_bloom >= 0 ? (ov_bloom != 0) : (preset >= 1);
-        int refl_p   = ov_refl >= 0  ? (ov_refl ? 2 : 0) : preset;
+        int refl_p   = ov_refl >= 0  ? (ov_refl > 2 ? 2 : ov_refl) : preset;
         int fog_on   = ov_fog >= 0   ? (ov_fog != 0)   : (preset >= 1);
         int shad_p   = ov_shad >= 0  ? (ov_shad > 2 ? 2 : ov_shad) : preset;
+        int ssao_on  = ov_ssao >= 0  ? (ov_ssao != 0) : (preset == 2);
+        int lights_on = ov_lights >= 0 ? (ov_lights != 0) : (preset >= 1);
+        int lights_sh = ov_lights >= 0 ? (ov_lights > 1 ? 1 : (ov_lights != 0 && preset == 2)) : (preset == 2);
         // 1. Bloom / emissive object glow (Low off, Medium/High on): keep BloomJob::UpdateEnable stock so
         //    PostEffectPipelineJob never ghosts; skip BloomJob::Execute early and zero bloomScale/Tonemap/CombineJob on Low.
         words[n++] = (game_code_word){main, 0x16fa408u, !bloom_on ? 0x1400025bu : 0x54004b61u, {0x54004b61u, 0x1400025bu}}; // BloomJob::Execute early return (skips 3.1ms downsample+upsample on Low)
@@ -1069,17 +1074,17 @@ void dm_game_quality_patch(int preset) {
         words[n++] = (game_code_word){main, 0x16dcec8u, !bloom_on ? 0x2a1f03e8u : 0x39400128u, {0x39400128u, 0x2a1f03e8u}}; // CombineJob FxBloomParameter->enable
         // 2. Native OcclusionCapsule, local light shadow, and Detail UBOs (keep SSSS and SHLightField intact on all tiers).
         words[n++] = (game_code_word){main, 0x16d4ce0u, !fog_on ? 0x2a1f03f5u : 0x39404015u, {0x39404015u, 0x2a1f03f5u}}; // DeferredShadingJob FxOcclusionCapsuleParameter->enable
-        words[n++] = (game_code_word){main, 0x16d5aacu, refl_p == 2 ? 0x1a9f07e8u : 0x2a1f03e8u, {0x1a9f07e8u, 0x2a1f03e8u}}; // DeferredShadingJob enable_local_light_shadow
+        words[n++] = (game_code_word){main, 0x16d5aacu, lights_sh ? 0x1a9f07e8u : 0x2a1f03e8u, {0x1a9f07e8u, 0x2a1f03e8u}}; // DeferredShadingJob enable_local_light_shadow
         words[n++] = (game_code_word){main, 0x1695f3cu, !fog_on ? 0x2a1f03e8u : 0x39404008u, {0x39404008u, 0x2a1f03e8u}}; // SceneParam FxOcclusionCapsuleParameter UBO enable
         words[n++] = (game_code_word){main, 0x169600cu, !fog_on ? 0x29007d1fu : 0x2d000500u, {0x2d000500u, 0x29007d1fu}}; // SceneParam FxDetailParameter UBO = {0,0} on Low
         // 3. Coordinated SSAO disable across all 7 sites (Low/Medium off, High stock).
-        words[n++] = (game_code_word){main, 0x17182acu, refl_p == 2 ? 0x1a9f07e1u : 0x2a1f03e1u, {0x1a9f07e1u, 0x2a1f03e1u}}; // SSAOJob::UpdateEnable
-        words[n++] = (game_code_word){main, 0x17182bcu, refl_p == 2 ? 0x394002a8u : 0x2a1f03e8u, {0x394002a8u, 0x2a1f03e8u}}; // SSAOJob valid-bit guard
-        words[n++] = (game_code_word){main, 0x16d4cd4u, refl_p == 2 ? 0x39402013u : 0x2a1f03f3u, {0x39402013u, 0x2a1f03f3u}}; // DeferredShadingJob enable_ao read
-        words[n++] = (game_code_word){main, 0x16d4ee8u, refl_p == 2 ? 0x1a9f07e8u : 0x2a1f03e8u, {0x1a9f07e8u, 0x2a1f03e8u}}; // DeferredShadingJob enable_ssao OR result
-        words[n++] = (game_code_word){main, 0x16d5078u, refl_p == 2 ? 0x39400d08u : 0x2a1f03e8u, {0x39400d08u, 0x2a1f03e8u}}; // DeferredShadingJob SSAO type==11 read
-        words[n++] = (game_code_word){main, 0x16ef578u, refl_p == 2 ? 0x39402008u : 0x2a1f03e8u, {0x39402008u, 0x2a1f03e8u}}; // SSAO consumer enable
-        words[n++] = (game_code_word){main, 0x1695f20u, refl_p == 2 ? 0x1e280da0u : 0x1e2e1000u, {0x1e280da0u, 0x1e2e1000u}}; // SceneParam u_ssao_param.x = 1.0f cleanly disables SSAO without crushing blacks
+        words[n++] = (game_code_word){main, 0x17182acu, ssao_on ? 0x1a9f07e1u : 0x2a1f03e1u, {0x1a9f07e1u, 0x2a1f03e1u}}; // SSAOJob::UpdateEnable
+        words[n++] = (game_code_word){main, 0x17182bcu, ssao_on ? 0x394002a8u : 0x2a1f03e8u, {0x394002a8u, 0x2a1f03e8u}}; // SSAOJob valid-bit guard
+        words[n++] = (game_code_word){main, 0x16d4cd4u, ssao_on ? 0x39402013u : 0x2a1f03f3u, {0x39402013u, 0x2a1f03f3u}}; // DeferredShadingJob enable_ao read
+        words[n++] = (game_code_word){main, 0x16d4ee8u, ssao_on ? 0x1a9f07e8u : 0x2a1f03e8u, {0x1a9f07e8u, 0x2a1f03e8u}}; // DeferredShadingJob enable_ssao OR result
+        words[n++] = (game_code_word){main, 0x16d5078u, ssao_on ? 0x39400d08u : 0x2a1f03e8u, {0x39400d08u, 0x2a1f03e8u}}; // DeferredShadingJob SSAO type==11 read
+        words[n++] = (game_code_word){main, 0x16ef578u, ssao_on ? 0x39402008u : 0x2a1f03e8u, {0x39402008u, 0x2a1f03e8u}}; // SSAO consumer enable
+        words[n++] = (game_code_word){main, 0x1695f20u, ssao_on ? 0x1e280da0u : 0x1e2e1000u, {0x1e280da0u, 0x1e2e1000u}}; // SceneParam u_ssao_param.x = 1.0f cleanly disables SSAO without crushing blacks
         // 4. Coordinated screen-space reflections (RLRJob + UBO/consumer sites): OFF on Low/Medium, ON on High.
         words[n++] = (game_code_word){main, 0x1706f8cu, refl_p == 2 ? 0x1a9f07e1u : 0x2a1f03e1u, {0x1a9f07e1u, 0x2a1f03e1u}}; // RLRJob::UpdateEnable
         words[n++] = (game_code_word){main, 0x1695ac4u, refl_p == 2 ? 0x394002c8u : 0x2a1f03e8u, {0x394002c8u, 0x2a1f03e8u}}; // RLR UBO enable #1
@@ -1141,8 +1146,8 @@ void dm_game_quality_patch(int preset) {
         words[n++] = (game_code_word){main, 0x166bc1cu, shad_p == 0 ? 0x52802008u : shad_p == 1 ? 0x52804008u : 0xb9400428u, {0xb9400428u, 0x52804008u, 0x52802008u}}; // FxRenderTargetSetting cb width compare
         words[n++] = (game_code_word){main, 0x166bc2cu, shad_p == 0 ? 0x52802008u : shad_p == 1 ? 0x52804008u : 0xb9400828u, {0xb9400828u, 0x52804008u, 0x52802008u}}; // FxRenderTargetSetting cb height compare
         // 9. Local point/spot light cuts (keep IBL, reflection probes, and directional specular intact so dark areas keep true blacks).
-        words[n++] = (game_code_word){main, 0x174e22cu, (!fog_on && refl_p == 0) ? 0x2a1f03e8u : 0x39404108u, {0x39404108u, 0x2a1f03e8u}}; // FxRenderOption->enableLocalLight=0 on Low (skips tile point-light loop)
-        words[n++] = (game_code_word){main, 0x174ce58u, refl_p == 2 ? 0xb9401508u : 0x2a1f03e8u, {0xb9401508u, 0x2a1f03e8u}}; // FxRenderOption->localLightShadowCount=0 on Low/Med
+        words[n++] = (game_code_word){main, 0x174e22cu, !lights_on ? 0x2a1f03e8u : 0x39404108u, {0x39404108u, 0x2a1f03e8u}}; // FxRenderOption->enableLocalLight=0 on Low (skips tile point-light loop)
+        words[n++] = (game_code_word){main, 0x174ce58u, lights_sh ? 0xb9401508u : 0x2a1f03e8u, {0xb9401508u, 0x2a1f03e8u}}; // FxRenderOption->localLightShadowCount=0 on Low/Med
         if (shadow_v110) {
             static const uint32_t shadow_q_v110[71] = {
                 0x1790a58u, 0x1790ebcu, 0x1792884u, 0x1773518u, 0x176b330u, 0x176c0fcu, 0x172c54cu, 0x172c61cu,
@@ -1158,25 +1163,27 @@ void dm_game_quality_patch(int preset) {
             for (unsigned i = 0; i < 71 && i < n; i++) words[i].off = shadow_q_v110[i];
         }
         if (!game_code_apply_words(words, n, preset)) return;
-        LOG("[quality] applied verified Shadow graphics preset: %s (bloom=%s, fog/detail=%s, refl/ao=%s, shadows=%s)",
-            names[preset], bloom_on ? "on" : "off", fog_on ? "on" : "off",
+        LOG("[quality] applied verified Shadow graphics preset: %s (bloom=%s, ssao=%s, refl=%s, lights=%s, fog=%s, shadows=%s)",
+            names[preset], bloom_on ? "on" : "off", ssao_on ? "on" : "off",
             refl_p == 2 ? "full" : refl_p == 1 ? "planar" : "off",
+            lights_on ? "on" : "off", fog_on ? "on" : "off",
             shad_p == 0 ? "off" : shad_p == 1 ? "512x512x2" : "1024x1024x2");
     } else {
         int sn_shad = ov_shad >= 0 ? (ov_shad > 2 ? 2 : ov_shad) : preset;
-        int sn_refl = ov_refl >= 0 ? (ov_refl ? 2 : 0) : preset;
+        int sn_blur = ov_ssao >= 0 ? (ov_ssao != 0) : (preset == 2);
+        int sn_fxaa = ov_refl >= 0 ? (ov_refl != 0) : (preset >= 1);
         int sn_fog  = ov_fog >= 0  ? (ov_fog != 0) : (preset >= 1);
         // Sonic Generations (main cf18321e v1.00 / d91c6750 v1.10): shadow map size, g_BlurRate motion/boost blur, g_UseFXAA, and g_LightScatteringMode.
         if (sonic_v0) {
             words[n++] = (game_code_word){main, 0x2282c30u, sn_shad == 0 ? 0x52800029u : sn_shad == 1 ? 0x52800049u : 0xb95fc289u, {0xb95fc289u, 0x52800049u, 0x52800029u}};
         }
-        words[n++] = (game_code_word){main, sonic_v110 ? 0x228adc4u : 0x228a8e4u, sn_refl == 2 ? 0x0d408180u : 0xd503201fu, {0x0d408180u, 0xd503201fu}};
-        words[n++] = (game_code_word){main, sonic_v110 ? 0x228b650u : 0x228b170u, sn_refl == 0 ? 0x2a1f03ecu : 0x3956818cu, {0x3956818cu, 0x2a1f03ecu}};
+        words[n++] = (game_code_word){main, sonic_v110 ? 0x228adc4u : 0x228a8e4u, sn_blur ? 0x0d408180u : 0xd503201fu, {0x0d408180u, 0xd503201fu}};
+        words[n++] = (game_code_word){main, sonic_v110 ? 0x228b650u : 0x228b170u, !sn_fxaa ? 0x2a1f03ecu : 0x3956818cu, {0x3956818cu, 0x2a1f03ecu}};
         words[n++] = (game_code_word){main, sonic_v110 ? 0x2287488u : 0x2286fa8u, !sn_fog ? 0xd503201fu : 0x6e040420u, {0x6e040420u, 0xd503201fu}}; // g_LightScatteringMode = 0.0f on Low
         if (!game_code_apply_words(words, n, preset)) return;
         LOG("[quality] applied verified Sonic graphics preset: %s (shadows=%s, blur=%s, fxaa=%s, scatter=%s)",
             names[preset], sn_shad == 0 ? "512x512" : sn_shad == 1 ? "1024x1024" : "2048x2048",
-            sn_refl == 2 ? "on" : "off", sn_refl == 0 ? "off" : "on", sn_fog ? "on" : "off");
+            sn_blur ? "on" : "off", sn_fxaa ? "on" : "off", sn_fog ? "on" : "off");
     }
 }
 
