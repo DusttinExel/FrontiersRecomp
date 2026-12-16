@@ -162,8 +162,14 @@ static void exec_ops(const uint8_t *p) {
         case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
         case OP_BARRIER: {   // keep pass open across safe order/invalidate barriers when g_order_keep is active and the pass has no shader-memory or TF writes
             int32_t bits = *(const int32_t *)a;
-            int keep = g_order_keep && S.pass_open == 1 && !g_pass_wmem && !g_tf_in_pass && !(bits & ~order_keep_mask());
-            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, keep ? " (order only: decided at the next draw)" : "");
+            int defer_keep = (S.pass_open == 2);
+            int keep = !defer_keep && g_order_keep && S.pass_open == 1 && !g_pass_wmem && !g_tf_in_pass && !(bits & ~order_keep_mask());
+            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, defer_keep ? " (deferred pass: kept for loadOp clear)" : keep ? " (order only: decided at the next draw)" : "");
+            if (defer_keep) {
+                if (g_narrow_op_bar) vk_img_barrier_nvn(vk_cmd(), bits);
+                else vk_img_barrier_dedup(vk_cmd());
+                break;
+            }
             if (keep) { g_order_pending = 1; break; }
             vk_end_pass();
             if (g_narrow_op_bar) vk_img_barrier_nvn(vk_cmd(), bits);
