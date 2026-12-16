@@ -85,10 +85,10 @@ JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnLsfgImported(JNIEnv *e
     if (err) (*env)->ReleaseStringUTFChars(env, jerr, err);
     dm_overlay_redraw();
 }
+static void mods_on_imported(int count);
 JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnModsChanged(JNIEnv *env, jclass cls, jint count) {
     (void)env; (void)cls;
-    if (count >= 0) atomic_store(&g_mods_active_count, count);
-    dm_overlay_redraw();
+    mods_on_imported(count);
 }
 void dm_menu_mods_label(char *out, int cap) {
     int c = atomic_load(&g_mods_active_count);
@@ -352,43 +352,97 @@ static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp
 int dm_opmode(void);   // hle_oe.c: the operation mode selected independently of internal resolution
 static _Atomic int g_target_fps, g_graphics_diagnostics;
 static _Atomic int g_set_quality;
-static _Atomic int g_v_shadows, g_v_bloom, g_v_ssao, g_v_refl, g_v_lights, g_v_fog, g_v_tex, g_v_aniso, g_v_fp16, g_vis_ver;
+static _Atomic int g_v_shadows, g_v_casc, g_v_bloom, g_v_ssao, g_v_refl, g_v_lights, g_v_fog, g_v_sharp, g_v_tex, g_v_aniso, g_v_fp16, g_vis_ver;
+static void set_opt_env(const char *k, int v, int maxv) {
+    if (v <= 0 || v > maxv) unsetenv(k);
+    else { char b[4]; snprintf(b, sizeof b, "%d", v - 1); setenv(k, b, 1); }
+}
 static void visual_settings_apply(int apply_live) {
-    int sh = atomic_load(&g_v_shadows), bl = atomic_load(&g_v_bloom), ao = atomic_load(&g_v_ssao);
+    int sh = atomic_load(&g_v_shadows), ca = atomic_load(&g_v_casc), bl = atomic_load(&g_v_bloom);
     int rf = atomic_load(&g_v_refl),    lt = atomic_load(&g_v_lights), fg = atomic_load(&g_v_fog);
-    int tx = atomic_load(&g_v_tex),     af = atomic_load(&g_v_aniso), fp = atomic_load(&g_v_fp16);
-    if (sh == 0) unsetenv("DM_SXS_SHADOWS"); else setenv("DM_SXS_SHADOWS", sh == 1 ? "0" : sh == 2 ? "1" : "2", 1);
-    if (bl == 0) unsetenv("DM_SXS_BLOOM");   else setenv("DM_SXS_BLOOM", bl == 1 ? "0" : "1", 1);
-    if (ao == 0) unsetenv("DM_SXS_SSAO");    else setenv("DM_SXS_SSAO", ao == 1 ? "0" : "1", 1);
-    if (rf == 0) unsetenv("DM_SXS_REFL");    else setenv("DM_SXS_REFL", rf == 1 ? "0" : rf == 2 ? "1" : "2", 1);
-    if (lt == 0) unsetenv("DM_SXS_LIGHTS");  else setenv("DM_SXS_LIGHTS", lt == 1 ? "0" : "1", 1);
-    if (fg == 0) unsetenv("DM_SXS_FOG");     else setenv("DM_SXS_FOG", fg == 1 ? "0" : "1", 1);
+    int sr = atomic_load(&g_v_sharp),   tx = atomic_load(&g_v_tex),    af = atomic_load(&g_v_aniso);
+    int fp = atomic_load(&g_v_fp16);
+    set_opt_env("DM_SXS_SHADOWS", sh, 4);
+    if (ca <= 0) unsetenv("DM_SXS_CASCADES");
+    else setenv("DM_SXS_CASCADES", ca == 1 ? "1" : ca == 2 ? "2" : "4", 1);
+    if (bl == 0) { unsetenv("DM_SXS_BLOOM"); unsetenv("DM_SXS_SSAO"); }
+    else if (bl == 1) { setenv("DM_SXS_BLOOM", "0", 1); setenv("DM_SXS_SSAO", "0", 1); }
+    else if (bl == 2) { setenv("DM_SXS_BLOOM", "1", 1); setenv("DM_SXS_SSAO", "0", 1); }
+    else { setenv("DM_SXS_BLOOM", "1", 1); setenv("DM_SXS_SSAO", "1", 1); }
+    unsetenv("DM_SXS_SSR"); unsetenv("DM_SXS_PLANAR"); unsetenv("DM_SXS_GODRAYS");
+    set_opt_env("DM_SXS_REFL", rf, 4);
+    unsetenv("DM_SXS_LIGHT_SHAD");
+    set_opt_env("DM_SXS_LIGHTS", lt, 3);
+    unsetenv("DM_SXS_CLOUDS"); unsetenv("DM_SXS_DECALS"); unsetenv("DM_SXS_OCCL"); unsetenv("DM_SXS_SCATTER");
+    set_opt_env("DM_SXS_FOG", fg, 3);
+    if (sr <= 0 || sr > 5) unsetenv("DM_VK_SHARP_OVERRIDE");
+    else { static const char *const sv[5] = {"0.00", "0.25", "0.50", "0.75", "1.00"}; setenv("DM_VK_SHARP_OVERRIDE", sv[sr - 1], 1); }
     if (!apply_live) {
         if (tx > 0) setenv("DM_VK_BC_CPU_HALF", tx == 1 ? "1" : "0", 1);
-        if (af > 0) setenv("DM_VK_AF", af == 1 ? "1" : af == 2 ? "2" : af == 3 ? "4" : "8", 1);
+        if (af > 0) setenv("DM_VK_AF", af == 1 ? "1" : af == 2 ? "2" : af == 3 ? "4" : af == 4 ? "8" : "16", 1);
         if (fp > 0) setenv("DM_VK_FP16", fp == 1 ? "0" : fp == 2 ? "1" : "2", 1);
     } else {
         dm_game_quality_patch(atomic_load(&g_set_quality));
     }
 }
+int dm_program_index(void);
 void dm_menu_visual_label(int item, char *out, int cap) {
     if (cap <= 0) return;
-    static const char *const sh_n[4] = {"Auto", "Off", "512", "1024"};
-    static const char *const rf_n[4] = {"Auto", "Off", "Planar", "Full"};
-    static const char *const on_n[3] = {"Auto", "Off", "On"};
+    int q = atomic_load(&g_set_quality); q = q < 0 ? 0 : q > 2 ? 2 : q;
+    int sonic = dm_program_index() == 1;
+    static const char *const sh_n[5] = {"Auto", "Off", "256", "512", "1024"};
+    static const char *const sh_s[4] = {"Auto", "512", "1024", "2048"};
+    static const char *const ca_n[4] = {"Auto", "1", "2", "4"};
+    static const char *const bl_n[4] = {"Auto", "Off", "Bloom", "Bloom+AO"};
+    static const char *const bl_s[3] = {"Auto", "Off", "Blur"};
+    static const char *const rf_n[5] = {"Auto", "Off", "Planar", "SSR", "Full"};
+    static const char *const lt_n[4] = {"Auto", "Off", "Local", "Loc+Sh"};
+    static const char *const fg_n[4] = {"Auto", "Off", "Fog", "Full"};
+    static const char *const sr_n[6] = {"Auto", "0%", "25%", "50%", "75%", "100%"};
     static const char *const tx_n[3] = {"Auto", "Half", "Full"};
-    static const char *const af_n[5] = {"Auto", "Off", "2x", "4x", "8x"};
+    static const char *const af_n[6] = {"Auto", "Off", "2x", "4x", "8x", "16x"};
     static const char *const fp_n[4] = {"Auto", "Off", "Safe", "Full"};
+    if (item == OVM_V_SHADOWS) {
+        int v = atomic_load(&g_v_shadows);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", sonic ? sh_s[q + 1] : (q == 0 ? "Off" : q == 1 ? "512" : "1024"));
+        else snprintf(out, (size_t)cap, "%s", sonic ? sh_s[v < 4 ? v : 1] : sh_n[v < 5 ? v : 0]);
+        return;
+    }
+    if (item == OVM_V_CASC) {
+        int v = atomic_load(&g_v_casc), sh = atomic_load(&g_v_shadows);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", sonic ? "-" : (sh == 1 || (!sh && q == 0)) ? "0" : "2");
+        else snprintf(out, (size_t)cap, "%s", ca_n[v < 4 ? v : 0]);
+        return;
+    }
+    if (item == OVM_V_BLOOM) {
+        int v = atomic_load(&g_v_bloom);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", sonic ? (q == 2 ? "Blur" : "Off") : (q == 0 ? "Off" : q == 1 ? "Bloom" : "Bloom+"));
+        else snprintf(out, (size_t)cap, "%s", sonic ? bl_s[v < 3 ? v : 2] : bl_n[v < 4 ? v : 0]);
+        return;
+    }
+    if (item == OVM_V_REFL) {
+        int v = atomic_load(&g_v_refl);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", sonic ? (q >= 1 ? "FXAA" : "Off") : (q == 0 ? "Off" : q == 1 ? "Planar" : "Full"));
+        else snprintf(out, (size_t)cap, "%s", sonic ? (v == 1 ? "Off" : "FXAA") : rf_n[v < 5 ? v : 0]);
+        return;
+    }
+    if (item == OVM_V_LIGHTS) {
+        int v = atomic_load(&g_v_lights);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", sonic ? "-" : (q == 0 ? "Off" : q == 1 ? "Local" : "Loc+Sh"));
+        else snprintf(out, (size_t)cap, "%s", lt_n[v < 4 ? v : 0]);
+        return;
+    }
+    if (item == OVM_V_FOG) {
+        int v = atomic_load(&g_v_fog);
+        if (!v) snprintf(out, (size_t)cap, "Auto:%s", q == 0 ? "Off" : sonic ? "Scatter" : "Full");
+        else snprintf(out, (size_t)cap, "%s", sonic ? (v == 1 ? "Off" : "Scatter") : fg_n[v < 4 ? v : 0]);
+        return;
+    }
     const char *s = "Auto";
-    if (item == OVM_V_SHADOWS) { int v = atomic_load(&g_v_shadows); s = sh_n[(v >= 0 && v < 4) ? v : 0]; }
-    else if (item == OVM_V_BLOOM)  { int v = atomic_load(&g_v_bloom);  s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_SSAO)   { int v = atomic_load(&g_v_ssao);   s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_REFL)   { int v = atomic_load(&g_v_refl);   s = rf_n[(v >= 0 && v < 4) ? v : 0]; }
-    else if (item == OVM_V_LIGHTS) { int v = atomic_load(&g_v_lights); s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_FOG)    { int v = atomic_load(&g_v_fog);    s = on_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_TEX)    { int v = atomic_load(&g_v_tex);    s = tx_n[(v >= 0 && v < 3) ? v : 0]; }
-    else if (item == OVM_V_ANISO)  { int v = atomic_load(&g_v_aniso);  s = af_n[(v >= 0 && v < 5) ? v : 0]; }
-    else if (item == OVM_V_FP16)   { int v = atomic_load(&g_v_fp16);   s = fp_n[(v >= 0 && v < 4) ? v : 0]; }
+    if (item == OVM_V_SHARP)       { int v = atomic_load(&g_v_sharp); s = sr_n[v >= 0 && v < 6 ? v : 0]; }
+    else if (item == OVM_V_TEX)    { int v = atomic_load(&g_v_tex);   s = tx_n[v >= 0 && v < 3 ? v : 0]; }
+    else if (item == OVM_V_ANISO)  { int v = atomic_load(&g_v_aniso); s = af_n[v >= 0 && v < 6 ? v : 0]; }
+    else if (item == OVM_V_FP16)   { int v = atomic_load(&g_v_fp16);  s = fp_n[v >= 0 && v < 4 ? v : 0]; }
     snprintf(out, (size_t)cap, "%s", s);
 }
 enum { DIAG_MODE_COUNT = 6 };
@@ -857,14 +911,15 @@ static void settings_load(void) {
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, (v >= 0 && v <= 2) ? v : (v != 0));
         else if (sscanf(line, "scheme=%d", &v) == 1) atomic_store(&g_set_scheme, v % 3);
-        else if (sscanf(line, "v_shadows=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_shadows, v);
-        else if (sscanf(line, "v_bloom=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_bloom, v);
-        else if (sscanf(line, "v_ssao=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_ssao, v);
-        else if (sscanf(line, "v_refl=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_refl, v);
-        else if (sscanf(line, "v_lights=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_lights, v);
-        else if (sscanf(line, "v_fog=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_fog, v);
+        else if (sscanf(line, "v_shadows=%d", &v) == 1 && v >= 0 && v < 5) atomic_store(&g_v_shadows, v);
+        else if (sscanf(line, "v_casc=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_casc, v);
+        else if (sscanf(line, "v_bloom=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_bloom, v);
+        else if (sscanf(line, "v_refl=%d", &v) == 1 && v >= 0 && v < 5) atomic_store(&g_v_refl, v);
+        else if (sscanf(line, "v_lights=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_lights, v);
+        else if (sscanf(line, "v_fog=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_fog, v);
+        else if (sscanf(line, "v_sharp=%d", &v) == 1 && v >= 0 && v < 6) atomic_store(&g_v_sharp, v);
         else if (sscanf(line, "v_tex=%d", &v) == 1 && v >= 0 && v < 3) atomic_store(&g_v_tex, v);
-        else if (sscanf(line, "v_aniso=%d", &v) == 1 && v >= 0 && v < 5) atomic_store(&g_v_aniso, v);
+        else if (sscanf(line, "v_aniso=%d", &v) == 1 && v >= 0 && v < 6) atomic_store(&g_v_aniso, v);
         else if (sscanf(line, "v_fp16=%d", &v) == 1 && v >= 0 && v < 4) atomic_store(&g_v_fp16, v);
         else if (!strncmp(line, "ui=", 3)) {   // ui=<layout>,<control>,<x>,<y>,<size>[,<hidden>]: x, y in 1/10000 of the window (-1 the layout's place), size in 1/1000
             char lay[16], name[32]; int x, y, z, hid = 0, l, i;
@@ -950,9 +1005,10 @@ static void settings_save(void) {
     if (target) fprintf(f, "target_fps=%d\n", TARGET_FPS[target]);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "scheme=%d\n", atomic_load(&g_set_scheme));
-    fprintf(f, "v_shadows=%d\nv_bloom=%d\nv_ssao=%d\nv_refl=%d\nv_lights=%d\nv_fog=%d\nv_tex=%d\nv_aniso=%d\nv_fp16=%d\n",
-            atomic_load(&g_v_shadows), atomic_load(&g_v_bloom), atomic_load(&g_v_ssao), atomic_load(&g_v_refl),
-            atomic_load(&g_v_lights), atomic_load(&g_v_fog), atomic_load(&g_v_tex), atomic_load(&g_v_aniso), atomic_load(&g_v_fp16));
+    fprintf(f, "v_shadows=%d\nv_casc=%d\nv_bloom=%d\nv_refl=%d\nv_lights=%d\nv_fog=%d\nv_sharp=%d\nv_tex=%d\nv_aniso=%d\nv_fp16=%d\n",
+            atomic_load(&g_v_shadows), atomic_load(&g_v_casc), atomic_load(&g_v_bloom), atomic_load(&g_v_refl),
+            atomic_load(&g_v_lights), atomic_load(&g_v_fog), atomic_load(&g_v_sharp), atomic_load(&g_v_tex),
+            atomic_load(&g_v_aniso), atomic_load(&g_v_fp16));
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
         _Atomic int *c = g_cust[0][l][i]; int x = atomic_load(&c[0]), y = atomic_load(&c[1]), z = atomic_load(&c[2]), hid = atomic_load(&c[3]);
         if ((x && y) || z || hid) fprintf(f, "ui=%s,%s,%d,%d,%d,%d\n", LAYOUT_NAMES[l], OV_LAYOUTS[0][i].name, x && y ? x - 1 : -1, x && y ? y - 1 : -1, z ? z : 1000, hid);
@@ -1921,6 +1977,7 @@ static void front_sync_display_hz(void) {
         front_call_game_activity_fps(g_act, 60.0f);
     }
 }
+static void mp_open(void);
 static void menu_do(int item) {
     if (item == OVM_OVERLAY) { atomic_store(&g_set_overlay, !atomic_load(&g_set_overlay)); atomic_store(&g_overlay, 1); settings_save(); }
     else if (item == OVM_RUMBLE) { int on = !atomic_load(&g_set_rumble); atomic_store(&g_set_rumble, on); dm_haptics_android_set(on); settings_save(); }
@@ -1989,17 +2046,24 @@ static void menu_do(int item) {
     else if (item == OVM_DLC) { menu_call_activity_void(g_dlc_picker_method, "DLC picker"); }
     else if (item == OVM_LSFG) { extern int vk_fg_get_mode(void); extern void vk_fg_set_mode(int); vk_fg_set_mode((vk_fg_get_mode() + 1) % 3); front_sync_display_hz(); settings_save(); }
     else if (item == OVM_LSFG_DLL) { menu_call_activity_void(g_lsfg_picker_method, "Lossless.dll picker"); }
-    else if (item == OVM_MODS) { menu_call_activity_void(g_mods_picker_method, "Mod manager"); }
-    else if (item == OVM_V_SHADOWS) { atomic_store(&g_v_shadows, (atomic_load(&g_v_shadows) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_BLOOM)  { atomic_store(&g_v_bloom, (atomic_load(&g_v_bloom) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_SSAO)   { atomic_store(&g_v_ssao, (atomic_load(&g_v_ssao) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_REFL)   { atomic_store(&g_v_refl, (atomic_load(&g_v_refl) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_LIGHTS) { atomic_store(&g_v_lights, (atomic_load(&g_v_lights) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_FOG)    { atomic_store(&g_v_fog, (atomic_load(&g_v_fog) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
-    else if (item == OVM_V_TEX)    { atomic_store(&g_v_tex, (atomic_load(&g_v_tex) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] texture filter saved (restart required)"); }
-    else if (item == OVM_V_ANISO)  { atomic_store(&g_v_aniso, (atomic_load(&g_v_aniso) + 1) % 5); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] anisotropy saved (restart required)"); }
-    else if (item == OVM_V_FP16)   { atomic_store(&g_v_fp16, (atomic_load(&g_v_fp16) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] FP16 shader mode saved (restart required)"); }
-    else if (item == OVM_V_RESET)  { atomic_store(&g_v_shadows, 0); atomic_store(&g_v_bloom, 0); atomic_store(&g_v_ssao, 0); atomic_store(&g_v_refl, 0); atomic_store(&g_v_lights, 0); atomic_store(&g_v_fog, 0); atomic_store(&g_v_tex, 0); atomic_store(&g_v_aniso, 0); atomic_store(&g_v_fp16, 0); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); LOG("[visuals] all visual overrides reset to Auto"); }
+    else if (item == OVM_MODS) { dm_haptics_android_tap(); mp_open(); return; }
+    else if (item == OVM_V_SHADOWS) { int mod = dm_program_index() == 1 ? 4 : 5; atomic_store(&g_v_shadows, (atomic_load(&g_v_shadows) + 1) % mod); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_CASC)    { atomic_store(&g_v_casc, (atomic_load(&g_v_casc) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_BLOOM)   { int mod = dm_program_index() == 1 ? 3 : 4; atomic_store(&g_v_bloom, (atomic_load(&g_v_bloom) + 1) % mod); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_REFL)    { int mod = dm_program_index() == 1 ? 3 : 5; atomic_store(&g_v_refl, (atomic_load(&g_v_refl) + 1) % mod); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_LIGHTS)  { atomic_store(&g_v_lights, (atomic_load(&g_v_lights) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_FOG)     { int mod = dm_program_index() == 1 ? 3 : 4; atomic_store(&g_v_fog, (atomic_load(&g_v_fog) + 1) % mod); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_SHARP)   { atomic_store(&g_v_sharp, (atomic_load(&g_v_sharp) + 1) % 6); atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save(); }
+    else if (item == OVM_V_TEX)     { atomic_store(&g_v_tex, (atomic_load(&g_v_tex) + 1) % 3); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] texture filter saved (restart required)"); }
+    else if (item == OVM_V_ANISO)   { atomic_store(&g_v_aniso, (atomic_load(&g_v_aniso) + 1) % 6); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] anisotropy saved (restart required)"); }
+    else if (item == OVM_V_FP16)    { atomic_store(&g_v_fp16, (atomic_load(&g_v_fp16) + 1) % 4); atomic_fetch_add(&g_vis_ver, 1); settings_save(); LOG("[visuals] FP16 shader mode saved (restart required)"); }
+    else if (item == OVM_V_RESET)   {
+        atomic_store(&g_v_shadows, 0); atomic_store(&g_v_casc, 0); atomic_store(&g_v_bloom, 0); atomic_store(&g_v_ssao, 0);
+        atomic_store(&g_v_refl, 0); atomic_store(&g_v_lights, 0); atomic_store(&g_v_fog, 0); atomic_store(&g_v_sharp, 0);
+        atomic_store(&g_v_tex, 0); atomic_store(&g_v_aniso, 0); atomic_store(&g_v_fp16, 0);
+        atomic_fetch_add(&g_vis_ver, 1); visual_settings_apply(1); settings_save();
+        LOG("[visuals] all visual overrides reset to Auto");
+    }
     if (item >= 0 && item < OVM_N) dm_haptics_android_tap();
     if (item == OVM_RESUME) menu_close(); else dm_overlay_redraw();
 }
@@ -2073,14 +2137,96 @@ static void save_export(void) {
     if (pthread_create(&t, NULL, export_run, NULL)) { atomic_store(&g_sv_st, OVX_FAILED); LOG("[RED] [saves] cannot start the export"); } else pthread_detach(t);
 }
 static void sp_changed(void) { atomic_fetch_add(&g_sp_ver, 1); dm_overlay_redraw(); }
-static int sp_per(void) { return g_sp.mode == 1 ? DP_PER : SP_PER; }
-static int sp_total(void) { return g_sp.mode == 1 ? g_drv_count : g_sp.n; }
+#define MOD_MAX 64
+typedef struct { char name[96]; int enabled; } dm_mod_entry;
+static pthread_mutex_t g_mod_mu = PTHREAD_MUTEX_INITIALIZER;
+static dm_mod_entry g_mod_list[MOD_MAX];
+static int g_mod_count;
+static int mod_entry_cmp(const void *a, const void *b) {
+    return strcasecmp(((const dm_mod_entry *)a)->name, ((const dm_mod_entry *)b)->name);
+}
+static int dir_exists_m(const char *path) {
+    struct stat st; return !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+static void mods_scan_all(void) {
+    char mdir[600], cfg[620];
+    snprintf(mdir, sizeof mdir, "%s/romfs_mods", g_root);
+    mkdir(mdir, 0755);
+    snprintf(cfg, sizeof cfg, "%s/mods.txt", mdir);
+    char dis[MOD_MAX][96]; int ndis = 0;
+    FILE *cf = fopen(cfg, "r");
+    if (cf) {
+        char line[512];
+        while (fgets(line, sizeof line, cf)) {
+            char *nl = line + strcspn(line, "\r\n"); *nl = 0;
+            char *eq = strchr(line, '=');
+            if (!eq || line[0] == '#') continue;
+            *eq = 0;
+            if (atoi(eq + 1) == 0 && line[0] && ndis < MOD_MAX) snprintf(dis[ndis++], sizeof dis[0], "%s", line);
+        }
+        fclose(cf);
+    }
+    pthread_mutex_lock(&g_mod_mu);
+    g_mod_count = 0;
+    DIR *d = opendir(mdir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && g_mod_count < MOD_MAX) {
+            if (de->d_name[0] == '.') continue;
+            char cand[900]; snprintf(cand, sizeof cand, "%s/%s", mdir, de->d_name);
+            if (!dir_exists_m(cand)) continue;
+            dm_mod_entry *m = &g_mod_list[g_mod_count++];
+            snprintf(m->name, sizeof m->name, "%s", de->d_name);
+            m->enabled = 1;
+            for (int j = 0; j < ndis; j++) if (!strcmp(dis[j], m->name)) { m->enabled = 0; break; }
+        }
+        closedir(d);
+    }
+    if (g_mod_count > 1) qsort(g_mod_list, (size_t)g_mod_count, sizeof g_mod_list[0], mod_entry_cmp);
+    int act = 0;
+    for (int i = 0; i < g_mod_count; i++) if (g_mod_list[i].enabled) act++;
+    pthread_mutex_unlock(&g_mod_mu);
+    atomic_store(&g_mods_active_count, act);
+}
+static void mods_save_config(void) {
+    char cfg[620], tmp[640];
+    snprintf(cfg, sizeof cfg, "%s/romfs_mods/mods.txt", g_root);
+    snprintf(tmp, sizeof tmp, "%s.tmp", cfg);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int act = 0;
+    pthread_mutex_lock(&g_mod_mu);
+    for (int i = 0; i < g_mod_count; i++) {
+        fprintf(f, "%s=%d\n", g_mod_list[i].name, g_mod_list[i].enabled ? 1 : 0);
+        if (g_mod_list[i].enabled) act++;
+    }
+    pthread_mutex_unlock(&g_mod_mu);
+    fclose(f);
+    rename(tmp, cfg);
+    atomic_store(&g_mods_active_count, act);
+}
+static void mods_on_imported(int count) {
+    (void)count;
+    mods_scan_all();
+    pthread_mutex_lock(&g_sp_mu);
+    if (g_sp.mode == 2) {
+        g_sp.n = g_mod_count;
+        snprintf(g_sp.note, sizeof g_sp.note, "Imported (restart)");
+    }
+    pthread_mutex_unlock(&g_sp_mu);
+    atomic_fetch_add(&g_sp_ver, 1);
+    dm_overlay_redraw();
+}
+static int sp_per(void) { return (g_sp.mode == 1 || g_sp.mode == 2) ? DP_PER : SP_PER; }
+static int sp_total(void) { return g_sp.mode == 1 ? g_drv_count : g_sp.mode == 2 ? g_mod_count : g_sp.n; }
 static int sp_on_page(void) { int p = sp_per(), k = sp_total() - g_sp.page * p; return k < 0 ? 0 : k > p ? p : k; }   // the caller holds g_sp_mu
 static int sp_selectable(int row) {   // the rows a controller and a finger can choose
     pthread_mutex_lock(&g_sp_mu);
-    int ok;
+    int ok, p = sp_per(), tot = sp_total(), pages = (tot + p - 1) / p;
     if (g_sp.mode == 1) {
-        ok = (row >= 1 && row <= sp_on_page()) || (g_driver_picker_method != NULL && row == OVM_ROWS - 2) || row == OVM_ROWS - 1;
+        ok = (pages > 1 && row == 0) || (row >= 1 && row <= sp_on_page()) || (g_driver_picker_method != NULL && row == OVM_ROWS - 2) || row == OVM_ROWS - 1;
+    } else if (g_sp.mode == 2) {
+        ok = (pages > 1 && row == 0) || (row >= 1 && row <= sp_on_page()) || (g_mods_picker_method != NULL && row == OVM_ROWS - 2) || row == OVM_ROWS - 1;
     } else {
         ok = g_sp.closing ? 0 : g_sp.confirm ? row == OVM_ROWS - 2 || row == OVM_ROWS - 1 : (row >= 1 && row <= sp_on_page()) || row == OVM_ROWS - 1;
     }
@@ -2112,6 +2258,18 @@ static void dp_open(void) {
     pthread_mutex_unlock(&g_sp_mu);
     atomic_store(&g_sp_hi, cnt ? hi : OVM_ROWS - 1); atomic_store(&g_sp_on, 1); sp_changed();
     LOG("[graphics] driver picker opened (%d drivers)", cnt);
+}
+static void mp_open(void) {
+    mods_scan_all();
+    pthread_mutex_lock(&g_mod_mu);
+    int cnt = g_mod_count;
+    pthread_mutex_unlock(&g_mod_mu);
+    pthread_mutex_lock(&g_sp_mu);
+    g_sp.mode = 2; g_sp.n = cnt; g_sp.page = g_sp.confirm = g_sp.closing = 0; g_sp.ptr = -1; g_sp.note[0] = 0;
+    pthread_mutex_unlock(&g_sp_mu);
+    atomic_store(&g_sp_hi, cnt ? 1 : (g_mods_picker_method != NULL ? OVM_ROWS - 2 : OVM_ROWS - 1));
+    atomic_store(&g_sp_on, 1); sp_changed();
+    LOG("[mods] native mod manager opened (%d mods)", cnt);
 }
 static void menu_driver_pick(void) {
     if (!g_act || !g_act->vm || !g_act->clazz || !g_driver_picker_method) return;
@@ -2162,9 +2320,11 @@ static void sp_back(void) {   // the confirmation → the list → the menu (not
 static void *sp_end(void *a) {   // the panel's note shows for a moment, then the app ends; the next start imports the save (saves_android.c dm_saves_start)
     (void)a; sleep(3); LOG("[saves] the app ends for the import"); _exit(0);
 }
+static void sp_page(int d);
 static void sp_do(int row) {
     if (!sp_selectable(row)) return;
     dm_haptics_android_tap();
+    if (row == 0) { sp_page(1); return; }
     if (row == OVM_ROWS - 1) { sp_back(); return; }
     pthread_mutex_lock(&g_sp_mu);
     int mode = g_sp.mode;
@@ -2186,6 +2346,26 @@ static void sp_do(int row) {
         else if (picked.kind == 1) graphics_driver_select(1, NULL, NULL);
         else graphics_driver_select(1, picked.path, picked.name);
         settings_save();
+        pthread_mutex_lock(&g_sp_mu);
+        snprintf(g_sp.note, sizeof g_sp.note, "Restart to apply");
+        pthread_mutex_unlock(&g_sp_mu);
+        sp_changed();
+        return;
+    }
+    if (mode == 2) {
+        if (row == OVM_ROWS - 2) {
+            pthread_mutex_unlock(&g_sp_mu);
+            menu_call_activity_void(g_mods_picker_method, "Mod .zip picker");
+            return;
+        }
+        int idx = g_sp.page * DP_PER + row - 1;
+        pthread_mutex_unlock(&g_sp_mu);
+        pthread_mutex_lock(&g_mod_mu);
+        int valid = (idx >= 0 && idx < g_mod_count);
+        if (valid) g_mod_list[idx].enabled = !g_mod_list[idx].enabled;
+        pthread_mutex_unlock(&g_mod_mu);
+        if (!valid) return;
+        mods_save_config();
         pthread_mutex_lock(&g_sp_mu);
         snprintf(g_sp.note, sizeof g_sp.note, "Restart to apply");
         pthread_mutex_unlock(&g_sp_mu);
@@ -2263,6 +2443,29 @@ int dm_save_rows(ov_srow rows[OVM_ROWS]) {   // (gfx_vk_present.c ov_save_panel)
         } else {
             const char *d = strstr(g_root, "Android/data/");
             SP_ROW(OVM_ROWS - 2, OVS_NOTE, "Drop drivers in %s/drivers", d ? d : g_root);
+        }
+        SP_ROW(OVM_ROWS - 1, OVS_BACK, "Back");
+    } else if (g_sp.mode == 2) {
+        pthread_mutex_lock(&g_mod_mu);
+        int cnt = g_mod_count, pages = (cnt + DP_PER - 1) / DP_PER, k = sp_on_page();
+        SP_ROW(0, OVS_TITLE, "RomFS Mods (restart)");
+        if (pages > 1) snprintf(rows[0].right, sizeof rows[0].right, "Page %d/%d", g_sp.page + 1, pages);
+        else if (g_sp.note[0]) snprintf(rows[0].right, sizeof rows[0].right, "%s", g_sp.note);
+        else snprintf(rows[0].right, sizeof rows[0].right, "%d active", atomic_load(&g_mods_active_count));
+        for (int j = 0; j < k; j++) {
+            const dm_mod_entry *m = &g_mod_list[g_sp.page * DP_PER + j];
+            SP_ROW(1 + j, OVS_ITEM, "%s", m->name);
+            snprintf(rows[1 + j].right, sizeof rows[1 + j].right, "%s", m->enabled ? "Enabled" : "Disabled");
+        }
+        pthread_mutex_unlock(&g_mod_mu);
+        if (!cnt) {
+            const char *d = strstr(g_root, "Android/data/");
+            SP_ROW(1, OVS_NOTE, "No RomFS mods found yet.");
+            SP_ROW(2, OVS_NOTE, "Tap Import mod (.zip) below or copy folders to");
+            SP_ROW(3, OVS_NOTE, "%s/romfs_mods", d ? d : g_root);
+        }
+        if (g_mods_picker_method != NULL) {
+            SP_ROW(OVM_ROWS - 2, OVS_BUTTON, "Import mod (.zip)");
         }
         SP_ROW(OVM_ROWS - 1, OVS_BACK, "Back");
     } else if (g_sp.closing) {

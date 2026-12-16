@@ -238,6 +238,16 @@ DM_SXS_SSAO	int	-1	profile	live	front_android.c loader.c	SXSG per-effect SSAO / 
 DM_SXS_REFL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect reflections override: -1/auto = follow preset, 0 = Off, 1 = Planar, 2 = Full
 DM_SXS_LIGHTS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect local point/spot lights override: -1/auto = follow preset, 0 = Off, 1 = On
 DM_SXS_FOG	int	-1	profile	live	front_android.c loader.c	SXSG per-effect fog/decals/clouds override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SSR	int	-1	profile	live	front_android.c loader.c	SXSG per-effect screen-space reflections (RLRJob) override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_PLANAR	int	-1	profile	live	front_android.c loader.c	SXSG per-effect planar reflections / Sonic FXAA override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_GODRAYS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect godrays override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_LIGHT_SHAD	int	-1	profile	live	front_android.c loader.c	SXSG per-effect local light shadows override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_CLOUDS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect cloud shadows override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_DECALS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect deferred decals override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_OCCL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect occlusion capsules override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SCATTER	int	-1	profile	live	front_android.c loader.c	SXSG per-effect light scattering override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_CASCADES	int	-1	profile	live	front_android.c loader.c	Shadow Generations shadow cascade count override: -1/auto = follow preset, 1 / 2 / 4 cascades
+DM_VK_SHARP_OVERRIDE	str	auto	profile	live	front_android.c gfx_vk_present.c	Override SGSR/FSR 1.0 sharpening strength (auto or 0.00..1.00) without switching upscaler mode
 DM_VK_AF	float		profile	start	front_android.c gfx_vk_tex.c	Anisotropic filtering cap (auto or 1..16)
 DM_SXS_TILE_SUBGROUP	str	auto	profile	start	gfx_vk_core.c	Auto: require subgroup 64 for Shadow tiled deferred 8x8 compute shaders on Adreno GPUs reporting subgroupSize 128; 0 restores driver choice
 DM_SYMCHECK	str		debug	?	loader.c	

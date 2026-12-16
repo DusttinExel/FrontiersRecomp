@@ -13,11 +13,11 @@ class SxsgVisualsAndModsTest(unittest.TestCase):
         h = (ROOT / "nxnative/dm/android/overlay_layout.h").read_text()
         self.assertIn("#define OVM_TABS 4", h)
         self.assertIn('"Visuals"', h)
-        for sym in ("OVM_MODS", "OVM_V_SHADOWS", "OVM_V_BLOOM", "OVM_V_SSAO", "OVM_V_REFL", "OVM_V_LIGHTS", "OVM_V_FOG", "OVM_V_TEX", "OVM_V_ANISO", "OVM_V_FP16", "OVM_V_RESET"):
+        for sym in ("OVM_MODS", "OVM_V_SHADOWS", "OVM_V_BLOOM", "OVM_V_SSAO", "OVM_V_REFL", "OVM_V_LIGHTS", "OVM_V_FOG", "OVM_V_TEX", "OVM_V_ANISO", "OVM_V_FP16", "OVM_V_CASC", "OVM_V_SHARP", "OVM_V_RESET"):
             self.assertIn(sym, h)
 
         ldr = (ROOT / "nxnative/dm/host/loader.c").read_text()
-        for env_name in ("DM_SXS_SHADOWS", "DM_SXS_BLOOM", "DM_SXS_SSAO", "DM_SXS_REFL", "DM_SXS_LIGHTS", "DM_SXS_FOG"):
+        for env_name in ("DM_SXS_SHADOWS", "DM_SXS_BLOOM", "DM_SXS_SSAO", "DM_SXS_REFL", "DM_SXS_CASCADES", "DM_SXS_SSR", "DM_SXS_PLANAR", "DM_SXS_GODRAYS", "DM_SXS_LIGHT_SHAD", "DM_SXS_LIGHTS", "DM_SXS_FOG", "DM_SXS_CLOUDS", "DM_SXS_DECALS", "DM_SXS_OCCL", "DM_SXS_SCATTER"):
             self.assertIn(env_name, ldr)
 
         tex = (ROOT / "nxnative/dm/android/gfx_vk_tex.c").read_text()
@@ -28,12 +28,15 @@ class SxsgVisualsAndModsTest(unittest.TestCase):
         self.assertIn("apply_sgsr(", cas)
         pres = (ROOT / "nxnative/dm/android/gfx_vk_present.c").read_text()
         self.assertIn("cas_mid_ensure(", pres)
+        self.assertIn("DM_VK_SHARP_OVERRIDE", pres)
         self.assertIn('"FSR 1.0"', pres)
         self.assertIn('"SGSR"', pres)
 
         java = (ROOT / "nxnative/dm/android/java/org/nx2a/GameActivity.java").read_text()
         self.assertIn("public void openModManager()", java)
         self.assertIn("REQ_PICK_MOD_ZIP", java)
+        front = (ROOT / "nxnative/dm/android/front_android.c").read_text()
+        self.assertIn("g_sp.mode == 2", front)
 
     @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
     def test_mods_init_resolution_and_order(self):

@@ -245,74 +245,16 @@ public class GameActivity extends NativeActivity {
     public void openModManager() {
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                final File root = GameStorage.selected(GameActivity.this);
-                if (root == null) { showToast("Game storage unavailable"); return; }
-                final File modsDir = new File(root, "romfs_mods");
-                if (!modsDir.exists()) modsDir.mkdirs();
-                final File cfgFile = new File(modsDir, "mods.txt");
-
-                final java.util.Map<String, Boolean> cfgMap = new java.util.HashMap<String, Boolean>();
-                if (cfgFile.isFile()) {
-                    try (java.io.BufferedReader br = new java.io.BufferedReader(
-                            new java.io.InputStreamReader(new FileInputStream(cfgFile), StandardCharsets.UTF_8))) {
-                        String ln;
-                        while ((ln = br.readLine()) != null) {
-                            int eq = ln.indexOf('=');
-                            if (eq <= 0 || ln.startsWith("#")) continue;
-                            String k = ln.substring(0, eq).trim();
-                            String v = ln.substring(eq + 1).trim();
-                            cfgMap.put(k, !"0".equals(v));
-                        }
-                    } catch (IOException ignored) {}
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    startActivityForResult(intent, REQ_PICK_MOD_ZIP);
+                } catch (ActivityNotFoundException e) {
+                    showToast("File picker unavailable");
+                } catch (RuntimeException e) {
+                    showToast("Could not open file picker");
                 }
-
-                File[] kids = modsDir.listFiles();
-                final List<String> namesList = new ArrayList<String>();
-                if (kids != null) {
-                    for (File k : kids) {
-                        if (k.isDirectory() && !k.getName().startsWith(".")) namesList.add(k.getName());
-                    }
-                }
-                java.util.Collections.sort(namesList, String.CASE_INSENSITIVE_ORDER);
-
-                AlertDialog.Builder b = new AlertDialog.Builder(GameActivity.this);
-                b.setTitle("RomFS Mods (restart to apply)");
-                final String[] names = namesList.toArray(new String[0]);
-                final boolean[] checked = new boolean[names.length];
-                for (int i = 0; i < names.length; i++) {
-                    Boolean en = cfgMap.get(names[i]);
-                    checked[i] = (en == null) || en.booleanValue();
-                }
-
-                if (names.length == 0) {
-                    b.setMessage("No mods found.\n\nImport a .zip mod or copy mod folders into:\n" + modsDir.getAbsolutePath());
-                } else {
-                    b.setMultiChoiceItems(names, checked, new DialogInterface.OnMultiChoiceClickListener() {
-                        @Override public void onClick(DialogInterface d, int which, boolean isChecked) {
-                            checked[which] = isChecked;
-                        }
-                    });
-                    b.setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                        @Override public void onClick(DialogInterface d, int which) {
-                            saveModsConfig(modsDir, names, checked);
-                            showToast("Mods saved (restart to apply)");
-                        }
-                    });
-                }
-                b.setNeutralButton("Import .zip", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        try {
-                            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                            intent.addCategory(Intent.CATEGORY_OPENABLE);
-                            intent.setType("*/*");
-                            startActivityForResult(intent, REQ_PICK_MOD_ZIP);
-                        } catch (RuntimeException e) {
-                            showToast("Could not open file picker");
-                        }
-                    }
-                });
-                b.setNegativeButton("Close", null);
-                try { b.show(); } catch (RuntimeException ignored) {}
             }
         });
     }
