@@ -3048,7 +3048,8 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         // SXSG keeps the selected/game frame rate; temperature-based pacing is opt-in for other profiles.
         setenv("DM_THERMAL_PACE", "0", 1);
         setenv("DM_NVN_CPU_TEX2D_FIRST_USE", "1", 0);
-        setenv("DM_GPU_TURBO", "0", 0);
+        int mid_adreno = !is_mali_device() && !is_xclipse_device() && sxsg_cpu_max_mhz() > 0 && sxsg_cpu_max_mhz() < 2600;
+        setenv("DM_GPU_TURBO", mid_adreno ? "auto" : "0", 0);
         setenv("DM_PIN_REPLAY", "perf", 0);
         setenv("DM_PIN_GUEST", "perf", 0);
         setenv("DM_NVN_ASYNC", "1", 0);
@@ -3063,7 +3064,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
             setenv("DM_VK_MEMLOG", "10", 0);
         } else {
             setenv("DM_VK_SWAP_IMAGES", "3", 0);
-            setenv("DM_VK_PQ_MAX", sxsg_sys_ram_mb() <= 6656ull ? "1" : "2", 0);
+            setenv("DM_VK_PQ_MAX", "2", 0);
         }
         setenv("DM_MOTION", "0", 0);
         setenv("DM_SHAKE_G", "0", 0);

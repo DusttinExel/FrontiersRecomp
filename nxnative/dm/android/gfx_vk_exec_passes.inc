@@ -593,7 +593,7 @@ static int fast_clear_on(void) {
         if (e && !strcmp(e, "auto")) {
             // Keep clears in render-pass loadOps on older Adreno tile renderers;
             // Mali and Turnip handle empty clear-only passes via direct clears without an empty render pass.
-            on = !vk_is_adreno6xx() && !vk_is_adreno7xx();
+            on = !strcmp(vk_driver_kind(), "turnip") || (!vk_is_adreno6xx() && !vk_is_adreno7xx());
         } else on = e && atoi(e) != 0;
         VKLOG("clear-only pass path: %s (driver %s, DM_VK_FAST_CLEAR=%s)",
               on ? "direct image clears" : "render-pass loadOp CLEAR", vk_driver_kind(), e ? e : "unset/off");
