@@ -379,6 +379,10 @@ static void graphics_diagnostics_start(void) {
         setenv("DM_VK_FP16", "0", 1);
         setenv("DM_VK_MALI_UBO_SSBO", "0", 1);
         setenv("DM_VK_QUIRK_MALI_UBO_DYN_COMP", "0", 1);
+        setenv("DM_VK_DYN_SSBO", "0", 1);
+        setenv("DM_VK_NARROW_BAR", "0", 1);
+        setenv("DM_VK_UBWC", "0", 1);
+        setenv("DM_VK_FAST_CLEAR", "0", 1);
     } else if (m == 4) {
         setenv("DM_VK_NOCULL", "1", 1);
     } else if (m == 5) {
@@ -3033,6 +3037,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         // Resolve the default after Vulkan selects the physical device; Android EGL properties can be missing or stale.
         if (!getenv("DM_VK_FAST_CLEAR")) setenv("DM_VK_FAST_CLEAR", "auto", 0);
         setenv("DM_VK_DROP_UNUSED_DEP", "1", 0);
+        setenv("DM_VK_DYN_SSBO", "1", 0);
         setenv("DM_VK_ORDER_KEEP", "2", 0);
         setenv("DM_VK_NARROW_OP_BARRIER", "1", 0);
         setenv("DM_VK_CB_DRAWS", "0", 0);

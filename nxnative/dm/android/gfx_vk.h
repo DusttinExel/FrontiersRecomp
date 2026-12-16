@@ -176,6 +176,7 @@ void vk_img_barrier_all(VkCommandBuffer cb);   // version 1: one global memory b
 void vk_img_barrier_dedup(VkCommandBuffer cb);
 void vk_img_barrier_nvn(VkCommandBuffer cb, int32_t bits);
 void vk_img_barrier_pass(VkCommandBuffer cb);
+void vk_img_barrier_pass_ex(VkCommandBuffer cb, int need_vs);
 void vk_barrier_gfx_pass_end(VkCommandBuffer cb);
 void vk_barrier_gfx_pass_end_ex(VkCommandBuffer cb, int wmem);
 void vk_barrier_compute_before(VkCommandBuffer cb, int indirect);
@@ -213,7 +214,7 @@ typedef struct {
                                                                                     // that declare the vec4 outputs xo (bit = location) the next stage reads, and (fd) that write gl_FragDepth = gl_FragCoord.z
     int depth_repl;                     // a fragment shader that writes gl_FragDepth (DepthReplacing / DepthGreater / DepthLess)
     uint8_t direct_handles, readback_safe;  // immutable reflection facts, zero keeps conservative handling
-    uint8_t fs_discard, vs_fsq;         // fs_discard: OpKill/Demote/Terminate in fragment shader; vs_fsq: attribute-less VertexIndex fullscreen triangle VS
+    uint8_t fs_discard, vs_fsq, vs_reads_mem; // fs_discard: OpKill/Demote/Terminate in fragment shader; vs_fsq: attribute-less VertexIndex fullscreen triangle VS; vs_reads_mem: VS reads textures/images/SSBOs
     uint32_t in_locs, out_locs;         // the vec4 (or per-vertex vec4) inputs and outputs it declares, by location
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
     uint8_t memo_ntex;
@@ -223,6 +224,8 @@ typedef struct {
 } vkshader_t;
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader
 vkshader_t *vk_shader_quiet(uint64_t key, int stage);   // same, without logging missing-shader [RED] messages (prewarm)
+int vk_bundle_any_vs_reads_mem(void);
+int vk_shader_vs_reads_mem_key(uint64_t key);
 vkshader_t *vk_shader_gs_topo(vkshader_t *gs, VkPrimitiveTopology topo);   // the geometry shader translated for the draw's input primitive (shader_vk.py gs_variant_key); gs when there is none
 VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi);   // the module, or its variant (integer views; extra outputs; fragment depth written)
 int vk_shader_gs_split_ready(vkshader_t *s); // both modules exist before either pass may be recorded

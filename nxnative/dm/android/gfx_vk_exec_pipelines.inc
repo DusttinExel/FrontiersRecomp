@@ -55,6 +55,24 @@ static void bind_program(const p_bind_program *bp) {
     for (int st = 0; st < 6; st++) if (S.sh[st] != nw[st]) { S.sh[st] = nw[st]; g_pipe_gen++; }
     S.prog_ok = S.sh[0] || S.sh[5];   // a vertex-only program draws depth only (prepare_draw)
 }
+static int prog_vs_reads_mem(const p_bind_program *bp) {
+    int vk_shader_stage(uint64_t key);
+    uint32_t mask = (uint32_t)bp->stages & 0x3f;
+    if (mask && !(mask & 1u)) return 0;
+    if (!bp->prog) return 0;
+    for (unsigned i = 0; i < 6; i++) {
+        uint8_t k[8]; if (!prog_key(bp->prog, i, k)) break;
+        uint64_t kk = key64(k);
+        if (!kk) continue;
+        unsigned idx = sh_l1_idx(kk);
+        if (g_sh_l1[idx].sh && g_sh_l1[idx].key == kk) {
+            if (g_sh_l1[idx].stage == 0) return g_sh_l1[idx].sh->vs_reads_mem;
+            continue;
+        }
+        if (vk_shader_stage(kk) == 0) return vk_shader_vs_reads_mem_key(kk);
+    }
+    return 0;
+}
 typedef struct {
     uint64_t key[3]; uint32_t topo, restart, raster_discard, cull, front, mode, depth_clamp, bias_en, debug_mode;
     uint32_t dt, dw, df, st, sf[2], sfail[2], szfail[2], szpass[2];

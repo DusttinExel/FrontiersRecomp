@@ -593,7 +593,7 @@ static int ubwc_mode(void) {
         // Shadow's final composite reads its RGBA8 output as packed R32ui.
         // Keep integer views on 4-byte colour targets (bit 8) without dropping UBWC on 8-byte HDR targets.
         int sxsg = (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull;
-        v = e ? atoi(e) : (vk_is_mali() || vk_is_xclipse()) ? 0 : sxsg ? 11 : 3;
+        v = e ? atoi(e) : vk_is_xclipse() ? 0 : sxsg ? 11 : 3;
     }
     return v;
 }

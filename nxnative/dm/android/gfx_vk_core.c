@@ -2003,12 +2003,13 @@ static VkMemoryBarrier2 full_barrier(void) {
 }
 static _Thread_local VkCommandBuffer tl_bar_cb;
 static _Thread_local int tl_bar_state;   // 0 = dirty/active pass or unknown, 1 = full ALL_COMMANDS barrier, 2 = graphics pass just ended (SSBO/storage possible), 3 = clean graphics pass just ended, 4 = compute dispatch just ended, 5 = transfer writes just ended
+static _Thread_local int tl_bar_compute_need;   // set when an explicit NVN barrier occurs while tl_bar_state == 4
 static int narrow_bar_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_VK_NARROW_BAR"); on = !(e && !atoi(e)); }
     return on;
 }
-void vk_barrier_dirty(void) { tl_bar_cb = VK_NULL_HANDLE; tl_bar_state = 0; }
+void vk_barrier_dirty(void) { tl_bar_cb = VK_NULL_HANDLE; tl_bar_state = 0; tl_bar_compute_need = 0; }
 void vk_barrier_gfx_pass_end_ex(VkCommandBuffer cb, int wmem) {
     tl_bar_cb = cb;
     tl_bar_state = (!wmem && narrow_bar_on()) ? 3 : 2;
@@ -2017,7 +2018,7 @@ void vk_barrier_gfx_pass_end(VkCommandBuffer cb) { vk_barrier_gfx_pass_end_ex(cb
 void vk_img_barrier_all(VkCommandBuffer cb) {
     VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
-    tl_bar_cb = cb; tl_bar_state = 1;
+    tl_bar_cb = cb; tl_bar_state = 1; tl_bar_compute_need = 0;
 }
 void vk_img_barrier_lrz(VkCommandBuffer cb, int write) {
     if (!narrow_bar_on()) { vk_img_barrier_all(cb); return; }
@@ -2049,6 +2050,7 @@ void vk_img_barrier_nvn(VkCommandBuffer cb, int32_t bits) {
         // ORDER_INDIRECT_DATA (0x08), INVALIDATE_TEXTURE (0x10), INVALIDATE_SHADER (0x20),
         // or INVALIDATE_ZCULL (0x80) after a clean graphics pass upgrades to state 2 (ALL_GRAPHICS).
         if (tl_bar_state == 3 && (bits & (0x08 | 0x10 | 0x20 | 0x80))) tl_bar_state = 2;
+        if (tl_bar_state == 4) tl_bar_compute_need = 1;
         return;
     }
     vk_img_barrier_all(cb);
@@ -2079,9 +2081,13 @@ void vk_barrier_compute_before(VkCommandBuffer cb, int indirect) {
         return;
     }
     if (cb == tl_bar_cb && tl_bar_state == 4) {
+        if (!indirect && !tl_bar_compute_need) {
+            tl_bar_cb = cb; tl_bar_state = 0;
+            return;
+        }
         VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, dst_ac};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_st, 0, 1, &b, 0, NULL, 0, NULL);
-        tl_bar_cb = cb; tl_bar_state = 0;
+        tl_bar_cb = cb; tl_bar_state = 0; tl_bar_compute_need = 0;
         return;
     }
     if (cb == tl_bar_cb && tl_bar_state == 5) {
@@ -2095,7 +2101,7 @@ void vk_barrier_compute_before(VkCommandBuffer cb, int indirect) {
 }
 void vk_barrier_compute_after(VkCommandBuffer cb) {
     if (!narrow_bar_on()) { vk_img_barrier_all(cb); return; }
-    tl_bar_cb = cb; tl_bar_state = 4;
+    tl_bar_cb = cb; tl_bar_state = 4; tl_bar_compute_need = 0;
 }
 void vk_barrier_transfer_before(VkCommandBuffer cb) {
     if (!narrow_bar_on()) { vk_img_barrier_dedup(cb); tl_bar_state = 0; return; }
@@ -2143,7 +2149,7 @@ void vk_barrier_present(VkCommandBuffer cb, int use_cas) {
         use_cas ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1, &b, 0, NULL, 0, NULL);
 }
-void vk_img_barrier_pass(VkCommandBuffer cb) {
+void vk_img_barrier_pass_ex(VkCommandBuffer cb, int need_vs) {
     if (cb == tl_bar_cb && tl_bar_state == 1) { tl_bar_state = 0; return; }
     if (cb == tl_bar_cb && tl_bar_state == 5) {
         VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2180,12 +2186,13 @@ void vk_img_barrier_pass(VkCommandBuffer cb) {
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+        VkPipelineStageFlags dst_st = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (need_vs) dst_st |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
         vkCmdPipelineBarrier(cb,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0, 1, &b, 0, NULL, 0, NULL);
+            dst_st, 0, 1, &b, 0, NULL, 0, NULL);
         tl_bar_cb = cb; tl_bar_state = 0;
         return;
     }
@@ -2203,6 +2210,7 @@ void vk_img_barrier_pass(VkCommandBuffer cb) {
     vk_img_barrier_all(cb);
     tl_bar_state = 0;
 }
+void vk_img_barrier_pass(VkCommandBuffer cb) { vk_img_barrier_pass_ex(cb, 1); }
 void vk_gpu_wrote(uint64_t a, uint64_t n);
 static int pool_copy_pair_spans(VkCommandBuffer cb, const vkbuf_span *src, unsigned ns,
                                 const vkbuf_span *dst, unsigned nd) {

@@ -6,6 +6,7 @@ static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_r
 uint64_t g_tbdr_stats[4];   // [0]=fast_clear, [1]=dep_drop, [2]=dstore_none, [3]=sstore_none
 static const uint8_t *g_exec_next_op;
 static int rt_same(const p_set_rt *r);
+static int prog_vs_reads_mem(const p_bind_program *bp);
 static int pixel_history_busy(void);
 // NVN may bind one subresource in multiple colour slots while masking all but
 // one writer. Separate Vulkan attachments would load/store the same image twice
@@ -127,6 +128,50 @@ static void lrz_touch(vkimg_t *im, int write) {
 // GPU +1 ms), as did writing back only the one a pass switches away from (0 genuine drops in about 140 frames, GPU +0.6-0.8 ms of 13-18)
 static vkimg_t *g_lrz_prev;
 void vk_lrz_forget(vkimg_t *im) { if (g_lrz_prev == im) g_lrz_prev = NULL; }   // an image dropped (gfx_vk_tex.c img_drop)
+static int pass_vs_reads_mem_ahead(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_NARROW_BAR"); on = !(e && !atoi(e)); }
+    if (!on) return 1;
+    if (!vk_bundle_any_vs_reads_mem()) return 0;
+    if ((S.sh[0] && S.sh[0]->vs_reads_mem) || !g_exec_next_op) return 1;
+    const uint8_t *q = g_exec_next_op;
+    for (int step = 0; step < 512; step++) {
+        op_hdr h; memcpy(&h, q, sizeof h);
+        if (h.size < 8) return 1;
+        const uint8_t *a = q + 8;
+        switch (h.op) {
+        case OP_BIND_PROGRAM:
+            if (prog_vs_reads_mem((const p_bind_program *)a)) return 1;
+            break;
+        case OP_SET_RT:
+            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) break;
+            return 0;
+        case OP_BARRIER:
+            if (g_order_keep && !(*(const int32_t *)a & ~order_keep_mask())) break;
+            return 0;
+        case OP_END:
+        case OP_DISPATCH:
+        case OP_COPY_B2B:
+        case OP_COPY_B2T:
+        case OP_COPY_T2B:
+        case OP_COPY_T2T:
+        case OP_CLEAR_TEX:
+        case OP_CLEAR_BUF:
+        case OP_SIGNAL_EVENT:
+        case OP_REPORT_COUNTER:
+        case OP_FENCE_SYNC:
+            return 0;
+        case OP_JUMP:
+        case OP_CALL:
+        case OP_RENDER_COND:
+            return 1;
+        default:
+            break;
+        }
+        q += h.size;
+    }
+    return 1;
+}
 // 0: no pass could be begun (no render pass or framebuffer, and no dynamic rendering to fall back on): the caller records nothing that needs one
 static int pass_commit(void) {
     if (S.pass_open != 2) return S.pass_open == 1;
@@ -136,7 +181,7 @@ static int pass_commit(void) {
         return 0;
     }
     vkimg_t *dim = S.daspect ? P_att[8].im : NULL;
-    if (!g_x_nobar) vk_img_barrier_pass(vk_cmd());
+    if (!g_x_nobar) vk_img_barrier_pass_ex(vk_cmd(), pass_vs_reads_mem_ahead());
     if (P_cut_touch) { lrz_touch(dim, (g_lrz_touch & LRZ_CUT) != 0); P_cut_touch = 0; }
     if ((g_lrz_touch & LRZ_SWITCH) && dim && g_lrz_prev && g_lrz_prev != dim) lrz_touch(g_lrz_prev, 1);
     if (dim) g_lrz_prev = dim;
@@ -546,9 +591,9 @@ static int fast_clear_on(void) {
     if (on < 0) {
         const char *e = getenv("DM_VK_FAST_CLEAR");
         if (e && !strcmp(e, "auto")) {
-            // Keep clears in render-pass loadOps on the mobile tile renderers we target:
-            // an explicit vkCmdClear* may write the whole image out of tile memory.
-            on = !vk_is_mali() && !vk_is_adreno6xx() && !vk_is_adreno7xx();
+            // Keep clears in render-pass loadOps on older Adreno tile renderers;
+            // Mali and Turnip handle empty clear-only passes via direct clears without an empty render pass.
+            on = !vk_is_adreno6xx() && !vk_is_adreno7xx();
         } else on = e && atoi(e) != 0;
         VKLOG("clear-only pass path: %s (driver %s, DM_VK_FAST_CLEAR=%s)",
               on ? "direct image clears" : "render-pass loadOp CLEAR", vk_driver_kind(), e ? e : "unset/off");

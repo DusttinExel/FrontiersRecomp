@@ -17,6 +17,7 @@
 // spv_size: 0 = the SPIR-V is stored as it is (spv_len bytes; every version 1 entry), else a zstd frame of spv_len bytes that decompresses to spv_size (version 2)
 typedef struct __attribute__((packed)) { uint64_t key; uint32_t stage, spv_off, spv_len, refl_off, refl_len, spv_size; } bent;
 static const uint8_t *g_bundle; static uint32_t g_nent; static const bent *g_ent;
+static int g_bundle_vs_reads_mem = -1;
 // Validate only the index before publishing pointers into the mapping. Payloads
 // and reflection headers stay untouched until their shader is requested.
 void vk_shaders_open(const char *path) {
@@ -36,6 +37,7 @@ void vk_shaders_open(const char *path) {
         raw += e->spv_size ? e->spv_size : e->spv_len; stored += e->spv_len; nz += e->spv_size != 0; }
     if (bad) { VKLOG("[RED] %s: invalid shader index (%u bad records, %u shaders, %llu bytes): nothing will be drawn", path, bad, n, (unsigned long long)sz); munmap((void *)b, (size_t)sz); return; }
     g_bundle = b; g_nent = n; g_ent = t;
+    __atomic_store_n(&g_bundle_vs_reads_mem, -1, __ATOMIC_RELEASE);
     if (vk_sys_ram_mb() <= 9216ull) madvise((void *)b, (size_t)sz, MADV_RANDOM);
     VKLOG("shader bundle %s: version %u, %u shaders (%u zstd-compressed), %.1f MB; SPIR-V %.1f MB stored, %.1f MB decompressed", path, ver, n, nz, sz / 1048576.0, stored / 1048576.0, raw / 1048576.0);
 }
@@ -59,6 +61,41 @@ static const bent *find(uint64_t key) {
     return NULL;
 }
 int vk_shader_stage(uint64_t key) { bundle_auto(); const bent *e = g_bundle ? find(key) : NULL; return e ? (int)e->stage : -1; }   // the NVN stage the bundle has this shader as
+static int bind_reads_mem_vs(uint8_t k) {
+    return k == RK_SBUF || k == RK_UBO_PTR || k == RK_SBUF_UBO || k == RK_TEX || k == RK_TBUF ||
+           k == RK_IMG || k == RK_IMG_TBUF || k == RK_TEX_C2A || k == RK_TEX_UBO ||
+           k == RK_TBUF_UBO || k == RK_IMG_UBO || k == RK_TEXD || k == RK_UNKNOWN;
+}
+static int bent_vs_reads_mem(const bent *e) {
+    uint32_t roff = 0, rlen = 0;
+    memcpy(&roff, &e->refl_off, 4); memcpy(&rlen, &e->refl_len, 4);
+    if (rlen < 20) return 1;
+    const uint8_t *r = g_bundle + roff; uint32_t nbind = 0; memcpy(&nbind, r, 4);
+    if (20 + 20ull * nbind > rlen) return 1;
+    const dmsv_bind *b = (const dmsv_bind *)(r + 20);
+    for (uint32_t i = 0; i < nbind; i++) if (bind_reads_mem_vs(b[i].kind)) return 1;
+    return 0;
+}
+int vk_bundle_any_vs_reads_mem(void) {
+    bundle_auto();
+    int v = __atomic_load_n(&g_bundle_vs_reads_mem, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    if (!g_bundle) return 1;
+    int any = 0;
+    for (uint32_t i = 0; i < g_nent; i++) {
+        uint32_t st = 0; memcpy(&st, &g_ent[i].stage, 4);
+        if (st == 0 && bent_vs_reads_mem(&g_ent[i])) { any = 1; break; }
+    }
+    __atomic_store_n(&g_bundle_vs_reads_mem, any, __ATOMIC_RELEASE);
+    return any;
+}
+int vk_shader_vs_reads_mem_key(uint64_t key) {
+    bundle_auto();
+    const bent *e = g_bundle ? find(key) : NULL;
+    if (!e) return 0;
+    uint32_t st = 0; memcpy(&st, &e->stage, 4);
+    return st == 0 ? bent_vs_reads_mem(e) : 0;
+}
 // A shader's SPIR-V as the host's own copy (patched at module creation, then kept for the variants: vkshader_t spv), copied out of the mapping or decompressed from its zstd
 // frame. Called outside g_sh_mu: the replay thread looks its shaders up under that lock while the prewarm threads make theirs. Decompression contexts (94 KB each) are kept
 // for the next shader, one per thread decompressing at once. NULL, logged, when the module is not SPIR-V of its entry's length
@@ -1168,9 +1205,12 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     // Classify once, including shaders whose sets later hit the descriptor cache.
     // Keep the conservative path if the layout loop cannot visit every binding.
     s->direct_handles = s->readback_safe = s->nbind <= 96;
+    s->vs_reads_mem = (stage == 0 && s->nbind > 96) ? 1 : 0;
     for (int i = 0; i < s->nbind && nl < 96; i++) {
         const dmsv_bind *b = &s->b[i];
         int k = b->kind, d = b->desc;
+        if (stage == 0 && bind_reads_mem_vs((uint8_t)k))
+            s->vs_reads_mem = 1;
         if (k == RK_TEX_UBO || k == RK_TBUF_UBO || k == RK_IMG_UBO || k == RK_SBUF_UBO || b->samp == RS_UBO)
             s->direct_handles = 0;
         if (k == RK_SBUF || k == RK_SBUF_UBO || k == RK_IMG || k == RK_IMG_UBO || k == RK_IMG_TBUF ||
@@ -1179,7 +1219,11 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
         int dyn = 0;
         VkDescriptorType dtype = desc_type(b->desc);
         if (i < 64 && ((s->ubo_as_ssbo >> i) & 1ull)) {
-            dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (b->count == 1 && ndyn_sb < dynmax_sb) {
+                dyn = 2; ndyn_sb++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            } else {
+                dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            }
         } else if (b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && ndyn_ub < dynmax_ub) {
             dyn = 1; ndyn_ub++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         } else if (b->desc == RD_SSBO && b->kind == RK_SBUF && b->count == 1 && ndyn_sb < dynmax_sb) {
