@@ -1142,7 +1142,8 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
         if (rc < 0 && (rc == -4 || (rc == -1 && atomic_load(&g_zc_broken)) || p->lazy_n + 1 >= LAZY_TRIES)) {
             if (!pool_copied_alloc_auto(&q, size)) {
                 q.lo = lo; q.hi = lo + size;
-                q.baseline = malloc(size);
+                q.baseline = NULL; q.need_baseline = !g_vk_readback_ranges;
+                if (q.need_baseline) q.baseline = malloc(size);
                 q.span = nvn_dirty_span((void *)(uintptr_t)lo, size);
                 if (q.span) nvn_dirty_protect((void *)(uintptr_t)lo, size);
                 memcpy(q.shadow, (const void *)(uintptr_t)lo, size);
@@ -1150,7 +1151,7 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
                 pool_cache_sync(&q, 0, 0, size);
                 q.synced = 1; q.baseline_complete = 0; q.stamp0 = q.stamp = nvn_dirty_now();
                 pthread_rwlock_wrlock(&g_pool_mu);
-                p->buf = q.buf; p->mem = q.mem; p->shadow = q.shadow; p->baseline = q.baseline;
+                p->buf = q.buf; p->mem = q.mem; p->shadow = q.shadow; p->baseline = q.baseline; p->need_baseline = q.need_baseline;
                 p->noncoherent = q.noncoherent; p->span = q.span; p->synced = q.synced;
                 p->baseline_complete = 0; p->stamp0 = q.stamp0; p->stamp = q.stamp;
                 p->zero_copy = 0; p->left = 0;
@@ -1356,13 +1357,16 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
     for (int i = 0; i < g_npool; i++) {
         vkpool_t *p = &g_pool[i]; if (!p->shadow) continue;
         uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo, st = nvn_dirty_now();
-        if (!p->baseline) { p->baseline = malloc(size); if (!p->baseline) die("[RED] [vk] copied-pool baseline allocation failed (%llu bytes)", (unsigned long long)size);
-            p->synced = 0; if (mem_diag_on()) VKLOG("[memdiag] copy-back baseline allocated: %.2f MiB", size / 1048576.0); }
+        if ((p->need_baseline || !g_vk_readback_ranges) && !p->baseline) {
+            p->need_baseline = 1;
+            p->baseline = malloc(size); if (!p->baseline) die("[RED] [vk] copied-pool baseline allocation failed (%llu bytes)", (unsigned long long)size);
+            p->synced = 0; if (mem_diag_on()) VKLOG("[memdiag] copy-back baseline allocated: %.2f MiB", size / 1048576.0);
+        }
         if (!p->span && (p->span = nvn_dirty_span(lo, size))) p->synced = 0;   // tracked only now: copied whole once more, protected
         if (!p->synced || !p->span) {   // untracked: every sync copies all of it, as before
             if (diag) { int reason = !p->synced ? 0 : 1; reason_count[reason]++; reason_bytes[reason] += size; }
             if (p->span) SYNC_MEASURE(1, size, nvn_dirty_protect(lo, size));
-            SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size)); SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size)); pool_cache_sync(p, 0, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
+            SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size)); if (p->baseline) SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size)); pool_cache_sync(p, 0, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
         // judged against the sync before the last: a write whose fault took its generation before the last sync's stamp but stored it after that sync looked
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
         uint64_t first = size, last = 0;
@@ -1373,11 +1377,11 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             SYNC_MEASURE(1, n, nvn_dirty_protect(lo + off, n));
             SYNC_MEASURE(2, n, memcpy(p->shadow + off, lo + off, n)); g_sync_bytes += n;
             if (off < first) first = off; last = off + n;
-            if (p->baseline_complete) SYNC_MEASURE(3, n, memcpy(p->baseline + off, p->shadow + off, n));
+            if (p->baseline && p->baseline_complete) SYNC_MEASURE(3, n, memcpy(p->baseline + off, p->shadow + off, n));
         }
         // A full merge already refreshed the baseline; only uploaded blocks changed. A pool synced again with no merge since (no completion) takes a full snapshot.
         if (diag) { ns[0] += mem_diag_ns() - scan_start - (ns[1] + ns[2] + ns[3] - work_start); amount[0] += size; }
-        if (!p->baseline_complete) {
+        if (p->baseline && !p->baseline_complete) {
             if (diag) { int reason = p->flags & 0x2 ? 2 : 3; reason_count[reason]++; reason_bytes[reason] += size; }
             SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size));
         }
@@ -1432,6 +1436,28 @@ static uint64_t pool_merge_back(vkpool_t *p, uint64_t lo, uint64_t hi) {
     int diag = mem_diag_on(); uint64_t t = diag ? mem_diag_ns() : 0;
     uint64_t bytes = 0;
     uint8_t after[4096];
+    if (!p->baseline) {
+        p->need_baseline = 1;
+        // No baseline yet (GPU never wrote to this pool before): only copy back explicitly tracked subranges,
+        // and force a full baseline snapshot on the next sync for future submissions.
+        if (lo == p->lo && hi == p->hi) {
+            p->synced = 0;
+            if (diag) mem_diag_note(5, t, 0);
+            return 0;
+        }
+        for (uint64_t off = lo - p->lo, end = hi - p->lo; off < end; ) {
+            size_t n = end - off < sizeof after ? (size_t)(end - off) : sizeof after;
+            memcpy(after, p->shadow + off, n);
+            uint8_t *dst = (uint8_t *)(uintptr_t)(p->lo + off);
+            dm_guest_write_prepare(dst, n);
+            memcpy(dst, after, n);
+            bytes += n;
+            off += n;
+        }
+        p->synced = 0;
+        if (diag) mem_diag_note(5, t, hi - lo);
+        return bytes;
+    }
     // A whole-pool copy overwrote new CPU data even outside GPU writes (reproduced with independent bytes in one cache line).
     for (uint64_t off = lo - p->lo, end = hi - p->lo; off < end; ) {
         size_t n = end - off < sizeof after ? (size_t)(end - off) : sizeof after;
@@ -1469,11 +1495,11 @@ static void pools_copy_back(const struct vksub *s) {
             pool_cache_sync(p, 1, first, last);
             if (diag && p->noncoherent) { invalidate_ns += mem_diag_ns() - start; invalidate_calls++; invalidate_bytes += last - first; }
         }
-        if (!(p->flags & 0x2) && !s->readback_ranges) { bytes += pool_merge_back(p, p->lo, p->hi); p->baseline_complete = 1; continue; }
+        if (!(p->flags & 0x2) && !s->readback_ranges) { bytes += pool_merge_back(p, p->lo, p->hi); p->baseline_complete = p->baseline != NULL; continue; }
         // The baseline stays complete after a merge of the tracked ranges, for NVN CPU_UNCACHED pools too after a submission with an unknown writer: those pools
         // trust the tracked ranges, as before the baseline (an untracked GPU write stays in the GPU copy only and is merged with a later tracked range over it).
         // Taking a full snapshot at the next sync instead copied the whole pool before every submission: Unicorn Overlord's 860 MB CPU_UNCACHED pool, as before
-        p->baseline_complete = 1;
+        p->baseline_complete = p->baseline != NULL;
         for (int k = 0; k < s->ngw; k++) { uint64_t lo = s->gw[k].lo > p->lo ? s->gw[k].lo : p->lo, hi = s->gw[k].hi < p->hi ? s->gw[k].hi : p->hi;
             if (lo < hi) bytes += pool_merge_back(p, lo, hi); } }
     pthread_rwlock_unlock(&g_pool_mu);

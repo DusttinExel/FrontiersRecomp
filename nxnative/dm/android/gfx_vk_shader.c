@@ -1056,7 +1056,7 @@ static uint32_t *spv_fp16_relax_ex(uint32_t *w, uint32_t *nw_io, int is_cs) {
     if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : (!strcmp(vk_driver_kind(), "mali") ? 0 : 1); if (on < 0) on = 0; }
     if (on_cs < 0) { const char *e = getenv("DM_VK_FP16_CS"); on_cs = !(e && !atoi(e)); }
     uint32_t nw = *nw_io;
-    if ((is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;
+    if ((is_cs == 2 ? !on : is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;
     uint32_t bound = w[3];
     if (!bound || bound > (1u << 20)) return w;
     uint32_t fn = 0, insert_pos = 0, glsl_ext = 0, f32_ty = 0, out_mask = 0;
@@ -2021,7 +2021,11 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     w = spv_clamp_fn_array_idx(w, &nw, key);
     w = spv_strip_uv_nan_guard(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
-    else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
+    else if (stage == 5) {
+        int mali_sxs_light_cs = vk_is_mali() && (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull &&
+                                (key == 0xb8615fe92535c6faull || key == 0x0ac18878bfffc3eaull);
+        w = spv_fp16_relax_ex(w, &nw, mali_sxs_light_cs ? 2 : 1);
+    }
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);
     if (init_meta) {
         spv_io_locs(w, nw, &s->in_locs, &s->out_locs);

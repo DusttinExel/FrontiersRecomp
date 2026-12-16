@@ -3063,7 +3063,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
             setenv("DM_VK_MEMLOG", "10", 0);
         } else {
             setenv("DM_VK_SWAP_IMAGES", "3", 0);
-            setenv("DM_VK_PQ_MAX", (sxsg_sys_ram_mb() <= 6656ull || is_mali_device()) ? "1" : "2", 0);
+            setenv("DM_VK_PQ_MAX", sxsg_sys_ram_mb() <= 6656ull ? "1" : "2", 0);
         }
         setenv("DM_MOTION", "0", 0);
         setenv("DM_SHAKE_G", "0", 0);

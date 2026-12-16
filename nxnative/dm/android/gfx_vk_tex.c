@@ -1423,6 +1423,10 @@ static VkSampler make_sampler_ex(const samp_par *p, int unclamped) {
     float bias_limit = V.props.limits.maxSamplerLodBias;
     ci.mipLodBias = fminf(fminf(15.99f, bias_limit), fmaxf(fmaxf(-16, -bias_limit), p->lod_bias));
     ci.maxAnisotropy = fminf(V.max_aniso, fmaxf(1, floorf(p->aniso)));
+    if (vk_is_mali() && (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull && dm_program_index() == 1) {
+        float cap = vk_is_mali_low() ? 2.0f : 4.0f;
+        if (ci.maxAnisotropy > cap) ci.maxAnisotropy = cap;
+    }
     ci.anisotropyEnable = ci.maxAnisotropy > 1;
     ci.compareEnable = p->cmp_mode == 1; ci.compareOp = cmp_op(p->cmp_func);
     ci.minLod = p->minf >= 2 ? fmaxf(0, p->lod_min) : 0;
