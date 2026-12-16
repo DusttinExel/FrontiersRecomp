@@ -557,53 +557,94 @@ static void cv_text(const ov_canvas *cv, float x, float cy, const char *s, int s
     cv_ink k = {cv, c}; pf_draw(dm_overlay_font(), s, (int)(x + 0.5f), (int)(cy + PF_CAP * scale / 2.0f + 0.5f), scale, cv_text_plot, &k);
 }
 static const uint8_t C_WHITE[4] = {255, 255, 255, 255}, C_ACCENT[4] = {255, 60, 142, 255}, C_HOT[4] = {255, 64, 48, 255};
-static void ov_menu_icon(const ov_canvas *cv, const ov_ctl *c, const float b[4]) {   // the menu button: a dark pill with a ring and three bars
-    static const uint8_t fill[4] = {20, 20, 26, 170}, ring[4] = {255, 255, 255, 210};
-    float r = b[3], t = fmaxf(2, r * 0.07f);
+__attribute__((weak)) int dm_program_index(void);
+typedef struct {
+    uint8_t bg[4], border[4], panel2[4], accent[4], gold[4],
+            tab_on[4], tab_off[4], btn_face[4], btn_sel[4],
+            sw_off[4], sw_on[4], dim[4], text[4];
+} ov_ui_pal;
+static const ov_ui_pal *ov_ui_theme(void) {
+    static const ov_ui_pal sonic = {
+        .bg       = {10, 20, 46, 240},
+        .border   = {0, 195, 255, 255},
+        .panel2   = {14, 30, 68, 242},
+        .accent   = {0, 174, 255, 255},
+        .gold     = {255, 212, 42, 255},
+        .tab_on   = {18, 48, 102, 245},
+        .tab_off  = {12, 24, 54, 210},
+        .btn_face = {22, 44, 88, 235},
+        .btn_sel  = {24, 72, 148, 245},
+        .sw_off   = {38, 52, 82, 255},
+        .sw_on    = {0, 188, 255, 255},
+        .dim      = {150, 185, 225, 255},
+        .text     = {245, 250, 255, 255},
+    };
+    static const ov_ui_pal shadow = {
+        .bg       = {14, 12, 18, 242},
+        .border   = {228, 24, 56, 255},
+        .panel2   = {22, 16, 26, 244},
+        .accent   = {235, 32, 64, 255},
+        .gold     = {255, 196, 48, 255},
+        .tab_on   = {64, 16, 28, 245},
+        .tab_off  = {24, 18, 26, 210},
+        .btn_face = {36, 24, 34, 235},
+        .btn_sel  = {92, 20, 36, 245},
+        .sw_off   = {56, 46, 56, 255},
+        .sw_on    = {232, 32, 64, 255},
+        .dim      = {195, 165, 175, 255},
+        .text     = {252, 245, 248, 255},
+    };
+    return (dm_program_index && dm_program_index() == 1) ? &sonic : &shadow;
+}
+static void ov_menu_icon(const ov_canvas *cv, const ov_ctl *c, const float b[4]) {   // the menu button: a themed pill with a ring and three bars
+    const ov_ui_pal *ui = ov_ui_theme();
+    float r = b[3], t = fmaxf(2, r * 0.08f);
     for (int y = (int)(b[1] - b[3]) - 1; y <= (int)(b[1] + b[3]) + 1; y++) for (int x = (int)(b[0] - b[2]) - 1; x <= (int)(b[0] + b[2]) + 1; x++) {
         float d = ov_sdf(c, b, x + 0.5f - b[0], y + 0.5f - b[1]);
-        cv_blend(cv, x, y, fill, 0.5f - d); cv_blend(cv, x, y, ring, fminf(0.5f - d, 0.5f + d + t));
+        cv_blend(cv, x, y, ui->bg, 0.5f - d); cv_blend(cv, x, y, ui->border, fminf(0.5f - d, 0.5f + d + t));
     }
     float bw = r * 0.50f, bt = fmaxf(2, r * 0.11f), gap = r * 0.30f, cx = b[0], cy = b[1];
-    for (int k = -1; k <= 1; k++) cv_rrect(cv, cx - bw, cy + k * gap - bt / 2, cx + bw, cy + k * gap + bt / 2, bt / 2, C_WHITE);
+    for (int k = -1; k <= 1; k++) cv_rrect(cv, cx - bw, cy + k * gap - bt / 2, cx + bw, cy + k * gap + bt / 2, bt / 2, k == 0 ? ui->gold : ui->text);
 }
 // the text entry (front_android.c front_text_input), in the pause menu's panel: the game's title for it, the field with the text and a caret, the keyboard
 // (overlay_layout.h ov_kb_*: the same rectangles the touches are tested against) with the highlighted key, and the controller's keys
 static void ov_text_panel(const ov_canvas *cv) {
     char title[128], text[256]; int sel, shift; if (!dm_text_entry(title, sizeof title, text, sizeof text, &sel, &shift)) return;
-    float W = (float)cv->w, H = (float)cv->h, p[4] = {0, 0, W, H}, pad = W * 0.03f;
-    static const uint8_t bg[4] = {14, 14, 20, 236}, field[4] = {255, 255, 255, 30}, key[4] = {255, 255, 255, 26}, dim[4] = {200, 200, 210, 255};
-    cv_rrect(cv, 0, 0, W, H, H * 0.03f, bg);
+    const ov_ui_pal *ui = ov_ui_theme();
+    float W = (float)cv->w, H = (float)cv->h, p[4] = {0, 0, W, H}, pad = W * 0.03f, rad = H * 0.03f;
+    cv_rrect(cv, 0, 0, W, H, rad, ui->border);
+    cv_rrect(cv, 2, 2, W - 2, H - 2, fmaxf(1, rad - 2), ui->bg);
+    cv_rrect(cv, pad, 2, W - pad, 4.5f, 1.0f, ui->gold);
     int ts = (int)fmaxf(1, roundf(H * 0.045f / PF_CAP)), xs = (int)fmaxf(1, roundf(H * 0.06f / PF_CAP)), ks = (int)fmaxf(1, roundf(H * 0.05f / PF_CAP)), hs = (int)fmaxf(1, roundf(H * 0.036f / PF_CAP));
     float room = W - 4 * pad;
     while (title[0] && cv_text_w(title, ts) > room) pf_chop(title, strlen(title));   // a long title is cut
-    cv_text(cv, (W - cv_text_w(title, ts)) / 2, H * 0.07f, title, ts, C_WHITE);
-    cv_rrect(cv, pad, H * 0.14f, W - pad, H * 0.27f, H * 0.02f, field);
+    cv_text(cv, (W - cv_text_w(title, ts)) / 2, H * 0.07f, title, ts, ui->gold);
+    cv_rrect(cv, pad, H * 0.14f, W - pad, H * 0.27f, H * 0.02f, ui->panel2);
     char shown[260]; snprintf(shown, sizeof shown, "%s_", text);   // the caret
     const char *s = shown; while (*s && cv_text_w(s, xs) > room) pf_next(&s);   // the end of a long text
-    cv_text(cv, 2 * pad, H * 0.205f, s, xs, C_WHITE);
+    cv_text(cv, 2 * pad, H * 0.205f, s, xs, ui->text);
     static const char *wide[4] = {"Shift", "Space", "Del", "OK"};
     for (int i = 0; i < OVK_N; i++) {
         float r[4]; ov_kb_key(i, p, r);
         int on = i == sel || (i == OVK_SHIFT && shift);
-        cv_rrect(cv, r[0], r[1], r[0] + r[2], r[1] + r[3], r[3] * 0.18f, i == sel ? C_ACCENT : on ? field : key);
+        cv_rrect(cv, r[0], r[1], r[0] + r[2], r[1] + r[3], r[3] * 0.18f, i == sel ? ui->accent : on ? ui->btn_sel : ui->btn_face);
         char one[2] = {(char)ov_kb_char(i, shift), 0}; const char *l = i < 40 ? one : wide[i - 40];
         int ls = ks; while (ls > 1 && cv_text_w(l, ls) > r[2] * 0.85f) ls--;   // a wide key's word fits inside it
-        cv_text(cv, r[0] + (r[2] - cv_text_w(l, ls)) / 2, r[1] + r[3] / 2, l, ls, i == OVK_OK && i != sel ? C_ACCENT : C_WHITE);
+        cv_text(cv, r[0] + (r[2] - cv_text_w(l, ls)) / 2, r[1] + r[3] / 2, l, ls, i == OVK_OK && i != sel ? ui->gold : ui->text);
     }
     const char *k = "A key  B delete  Y shift  + OK  - cancel";   // one line, centred, smaller until it fits
     while (hs > 1 && cv_text_w(k, hs) > W - 2 * pad) hs--;
-    cv_text(cv, (W - cv_text_w(k, hs)) / 2, H * 0.95f, k, hs, dim);
+    cv_text(cv, (W - cv_text_w(k, hs)) / 2, H * 0.95f, k, hs, ui->dim);
 }
 static const uint8_t C_BG[4] = {14, 14, 20, 236}, C_LINE[4] = {255, 255, 255, 40}, C_HI[4] = {255, 255, 255, 34}, C_DIM[4] = {200, 200, 210, 255}, C_OFF[4] = {80, 80, 92, 255},
                      C_KNOB_OFF[4] = {215, 215, 222, 255};
 static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, int fill, int held, int max_s) {   // a rounded button with its word, capped to max_s when positive
-    static const uint8_t face[4] = {255, 255, 255, 30}, rim[4] = {255, 255, 255, 90};
-    float rad = b[3] * 0.28f; cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], rad, held ? C_WHITE : rim);
-    cv_rrect(cv, b[0] + 2, b[1] + 2, b[0] + b[2] - 2, b[1] + b[3] - 2, rad - 2, held ? C_ACCENT : fill ? C_ACCENT : face);
+    const ov_ui_pal *ui = ov_ui_theme();
+    float rad = b[3] * 0.28f; cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], rad, held || fill ? ui->gold : ui->border);
+    cv_rrect(cv, b[0] + 1.5f, b[1] + 1.5f, b[0] + b[2] - 1.5f, b[1] + b[3] - 1.5f, fmaxf(1, rad - 1.5f), held ? ui->btn_sel : fill ? ui->accent : ui->btn_face);
     int s = max_s > 0 ? max_s : (int)fmaxf(1, roundf(b[3] * 0.45f / PF_CAP));
     while (s > 1 && (PF_CAP * s > b[3] * 0.88f || cv_text_w(l, s) > b[2] * 0.88f)) s--;
-    cv_text(cv, b[0] + (b[2] - cv_text_w(l, s)) / 2, b[1] + b[3] / 2, l, s, C_WHITE);
+    cv_text(cv, b[0] + (b[2] - cv_text_w(l, s)) / 2, b[1] + b[3] / 2, l, s, ui->text);
 }
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
@@ -625,8 +666,9 @@ __attribute__((weak)) void dm_menu_pad_label(char *out, int cap) { snprintf(out,
 __attribute__((weak)) void dm_menu_visual_label(int item, char *out, int cap) { (void)item; snprintf(out, (size_t)cap, "Auto"); }
 __attribute__((weak)) void dm_menu_mods_label(char *out, int cap) { snprintf(out, (size_t)cap, "Manage"); }
 static void ov_menu_panel(const ov_canvas *cv, int st) {
+    const ov_ui_pal *ui = ov_ui_theme();
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
-    float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f;
+    float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f, rad = rh * 0.18f;
     int tab = ov_menu_state_tab(st), sel = (st >> 4 & 15) - 1, op = st >> 9 & 127;
     int is = (int)fmaxf(1, roundf(rh * 0.44f / PF_CAP));
     for (; is > 1; is--) {   // the widest row: its label, a gap and its control
@@ -637,33 +679,48 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
         }
         if (need <= rw && cv_text_w("Graphics", is) < rw / OVM_TABS - sh) break;
     }
-    cv_rrect(cv, 0, 0, p[2], p[3], rh * 0.18f, C_BG);
+    cv_rrect(cv, 0, 0, p[2], p[3], rad, ui->border);
+    cv_rrect(cv, 2, 2, p[2] - 2, p[3] - 2, fmaxf(1, rad - 2), ui->bg);
+    cv_rrect(cv, rad, 2, p[2] - rad, 4.5f, 1.0f, ui->gold);
     for (int row = 0; row < OVM_ROWS; row++) {
         int it = ov_menu_item(tab, row); ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x1 = r[0] + rw - rh * 0.15f;
         if (it < 0) continue;
-        if (row == sel) cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, C_HI);
-        if (it == OVM_TAB) {   // the tabs: a segmented bar, the open one filled
+        if (row == sel) {
+            cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, ui->btn_sel);
+            cv_rrect(cv, r[0], r[1] + rh * 0.14f, r[0] + fmaxf(3.0f, rh * 0.09f), r[1] + rh * 0.86f, 1.5f, ui->gold);
+        }
+        if (it == OVM_TAB) {   // the tabs: a themed segmented bar with an active underline
             float th = rh * 0.72f, tw = rw / OVM_TABS;
-            cv_rrect(cv, r[0], cy - th / 2, r[0] + rw, cy + th / 2, th / 2, C_OFF);
-            cv_rrect(cv, r[0] + tab * tw, cy - th / 2, r[0] + (tab + 1) * tw, cy + th / 2, th / 2, C_ACCENT);
-            for (int k = 0; k < OVM_TABS; k++) cv_text(cv, r[0] + k * tw + (tw - cv_text_w(OVM_TAB_NAMES[k], is)) / 2, cy, OVM_TAB_NAMES[k], is, k == tab ? C_WHITE : C_DIM);
-            cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, C_LINE);
+            cv_rrect(cv, r[0], cy - th / 2, r[0] + rw, cy + th / 2, rh * 0.16f, ui->tab_off);
+            cv_rrect(cv, r[0] + tab * tw, cy - th / 2, r[0] + (tab + 1) * tw, cy + th / 2, rh * 0.16f, ui->tab_on);
+            cv_rrect(cv, r[0] + tab * tw + rh * 0.12f, cy + th / 2 - 3.0f, r[0] + (tab + 1) * tw - rh * 0.12f, cy + th / 2, 1.0f, ui->gold);
+            for (int k = 0; k < OVM_TABS; k++) cv_text(cv, r[0] + k * tw + (tw - cv_text_w(OVM_TAB_NAMES[k], is)) / 2, cy, OVM_TAB_NAMES[k], is, k == tab ? ui->gold : ui->dim);
+            cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, ui->border);
             continue;
         }
-        if (it == OVM_RESUME) { cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE); cv_text(cv, r[0] + (rw - cv_text_w("Resume", is)) / 2, cy, "Resume", is, C_ACCENT); continue; }
-        cv_text(cv, r[0] + rh * 0.15f, cy, OVM_LABELS[it], is, row == sel ? C_WHITE : C_DIM);
+        if (it == OVM_RESUME) {
+            cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE);
+            float bw = fminf(rw * 0.65f, cv_text_w("Resume", is) + rh * 1.1f);
+            float bx0 = r[0] + (rw - bw) / 2, by0 = cy - rh * 0.36f, bx1 = bx0 + bw, by1 = cy + rh * 0.36f;
+            cv_rrect(cv, bx0, by0, bx1, by1, rh * 0.24f, ui->gold);
+            cv_rrect(cv, bx0 + 1.5f, by0 + 1.5f, bx1 - 1.5f, by1 - 1.5f, fmaxf(1, rh * 0.24f - 1.5f), row == sel ? ui->accent : ui->tab_on);
+            cv_text(cv, r[0] + (rw - cv_text_w("Resume", is)) / 2, cy, "Resume", is, ui->text);
+            continue;
+        }
+        cv_text(cv, r[0] + rh * 0.20f, cy, OVM_LABELS[it], is, row == sel ? ui->text : ui->dim);
         if (it == OVM_OPACITY) {   // the slider: its track, filled to the value, the knob and the percent
             float t[3]; ov_menu_track(p, row, t); float f = (float)(op - OV_OPACITY_MIN) / (OV_OPACITY_MAX - OV_OPACITY_MIN), th = fmaxf(2, rh * 0.08f), kr = rh * 0.20f;
             f = f < 0 ? 0 : f > 1 ? 1 : f;
-            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + t[2], t[1] + th / 2, th / 2, C_OFF);
-            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + f * t[2], t[1] + th / 2, th / 2, C_ACCENT);
-            cv_disc(cv, t[0] + f * t[2], t[1], kr, C_WHITE);
-            char v[8]; snprintf(v, sizeof v, "%d%%", op); cv_text(cv, x1 - cv_text_w(v, is), cy, v, is, C_WHITE);
+            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + t[2], t[1] + th / 2, th / 2, ui->sw_off);
+            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + f * t[2], t[1] + th / 2, th / 2, ui->accent);
+            cv_disc(cv, t[0] + f * t[2], t[1], kr, ui->gold);
+            cv_disc(cv, t[0] + f * t[2], t[1], kr * 0.65f, ui->text);
+            char v[8]; snprintf(v, sizeof v, "%d%%", op); cv_text(cv, x1 - cv_text_w(v, is), cy, v, is, ui->gold);
         } else if (it == OVM_EXPORT && (st >> 20 & 15) != OVX_IDLE) {   // the export's outcome in place of its button: its name, or why there is none
             char nm[64], v[80]; int x = dm_save_note(nm, sizeof nm), vs = is;
             snprintf(v, sizeof v, "%s", x == OVX_BUSY ? "Exporting..." : x == OVX_DONE ? nm : x == OVX_NOSAVE ? "No save yet" : "Failed");
             while (vs > 1 && cv_text_w(v, vs) > rw - cv_text_w(OVM_LABELS[it], is) - gap - rh * 0.3f) vs--;
-            cv_text(cv, x1 - cv_text_w(v, vs), cy, v, vs, x == OVX_FAILED ? C_ACCENT : C_WHITE);
+            cv_text(cv, x1 - cv_text_w(v, vs), cy, v, vs, x == OVX_FAILED ? ui->accent : x == OVX_DONE ? ui->gold : ui->text);
         } else if (it == OVM_SCALE) {
             int sc = (st >> 20) & 3;
             const char *val = OVM_SCALES[sc];
@@ -737,9 +794,9 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             cv_button_s(cv, b, value, strcmp(value, "Off") != 0, 0, is);
         } else {   // a switch
             int on = st >> (it == OVM_OVERLAY ? 0 : it == OVM_RUMBLE ? 1 : it == OVM_DIAGNOSTICS ? OVM_DIAGNOSTICS_BIT : 3) & 1; float sx0 = x1 - sw;
-            cv_rrect(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? C_ACCENT : C_OFF);
-            cv_disc(cv, on ? x1 - sh / 2 : sx0 + sh / 2, cy, sh / 2 - fmaxf(2, sh * 0.1f), on ? C_WHITE : C_KNOB_OFF);
-            const char *word = on ? "ON" : "OFF"; cv_text(cv, sx0 - gap - cv_text_w(word, is), cy, word, is, on ? C_WHITE : C_DIM);
+            cv_rrect(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? ui->sw_on : ui->sw_off);
+            cv_disc(cv, on ? x1 - sh / 2 : sx0 + sh / 2, cy, sh / 2 - fmaxf(2, sh * 0.1f), on ? ui->text : C_KNOB_OFF);
+            const char *word = on ? "ON" : "OFF"; cv_text(cv, sx0 - gap - cv_text_w(word, is), cy, word, is, on ? ui->gold : ui->dim);
         }
     }
 }
@@ -756,46 +813,65 @@ static const char *ov_ctl_name(const ov_ctl *c) {
          : !strcmp(c->label, "-") ? "Minus" : !strcmp(c->label, "+") ? "Plus" : c->label;
 }
 static void ov_edit_panel(const ov_canvas *cv, int st, float W, float H) {
+    const ov_ui_pal *ui = ov_ui_theme();
     float tb[4], pr[4]; ov_ed_rects_for(W, H, (float)cv->w, (float)cv->h, tb, pr);
     int held = (st >> 4 & 15) - 1, sel = (st >> 8 & 255) - 1;
     static const char *const words[OVE_ALL] = {"-", "+", "Reset", "Cancel", "Save", "Snap to grid: Off", "Hide", "Discard", "Keep editing"};
-    cv_rrect(cv, tb[0], tb[1], tb[0] + tb[2], tb[1] + tb[3], tb[3] * 0.14f, C_BG);
+    float tbrad = tb[3] * 0.14f;
+    cv_rrect(cv, tb[0], tb[1], tb[0] + tb[2], tb[1] + tb[3], tbrad, ui->border);
+    cv_rrect(cv, tb[0] + 2, tb[1] + 2, tb[0] + tb[2] - 2, tb[1] + tb[3] - 2, fmaxf(1, tbrad - 2), ui->bg);
     char hint[96]; int hid = (st & OVE_SEL_HIDDEN) != 0, can_hide = sel >= 0 && sel < OV_N && OV_CTLS[sel].kind != OV_MENU;
     if (sel >= 0 && sel < OV_N && hid) snprintf(hint, sizeof hint, "%s: hidden, Show", ov_ctl_name(&OV_CTLS[sel]));
     else if (sel >= 0 && sel < OV_N) snprintf(hint, sizeof hint, "%s: drag, pinch, - +", ov_ctl_name(&OV_CTLS[sel]));   // (short: 2x-scale letters on a phone)
     else snprintf(hint, sizeof hint, "Drag to move, pinch to resize");
     int hs = (int)fmaxf(1, roundf(tb[3] * 0.11f / PF_CAP)); while (hs > 1 && cv_text_w(hint, hs) > tb[2] * 0.94f) hs--;
-    cv_text(cv, tb[0] + (tb[2] - cv_text_w(hint, hs)) / 2, tb[1] + tb[3] * 0.14f, hint, hs, sel >= 0 ? C_WHITE : C_DIM);
+    cv_text(cv, tb[0] + (tb[2] - cv_text_w(hint, hs)) / 2, tb[1] + tb[3] * 0.14f, hint, hs, sel >= 0 ? ui->gold : ui->dim);
     for (int i = 0; i < OVE_N; i++) { float b[4]; ov_ed_button(i, tb, b); int grid = i == OVE_GRID && (st & OVE_GRID_ON);
-        if (i == OVE_HIDE && !can_hide) { cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], b[3] * 0.3f, C_OFF); int ws = (int)fmaxf(1, roundf(b[3] * 0.45f / 7));
-            while (ws > 1 && cv_text_w(words[i], ws) > b[2] * 0.9f) ws--; cv_text(cv, b[0] + (b[2] - cv_text_w(words[i], ws)) / 2, b[1] + b[3] / 2, words[i], ws, C_DIM); continue; }   // nothing to hide
+        if (i == OVE_HIDE && !can_hide) { cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], b[3] * 0.3f, ui->sw_off); int ws = (int)fmaxf(1, roundf(b[3] * 0.45f / 7));
+            while (ws > 1 && cv_text_w(words[i], ws) > b[2] * 0.9f) ws--; cv_text(cv, b[0] + (b[2] - cv_text_w(words[i], ws)) / 2, b[1] + b[3] / 2, words[i], ws, ui->dim); continue; }   // nothing to hide
         cv_button(cv, b, i == OVE_HIDE && hid ? "Show" : grid ? "Snap to grid: On" : words[i], i == OVE_SAVE || grid || (i == OVE_HIDE && hid), i == held); }
     if (!(st & 1)) return;
-    cv_rrect(cv, pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3], pr[3] * 0.10f, C_BG);
+    float prrad = pr[3] * 0.10f;
+    cv_rrect(cv, pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3], prrad, ui->gold);
+    cv_rrect(cv, pr[0] + 2, pr[1] + 2, pr[0] + pr[2] - 2, pr[1] + pr[3] - 2, fmaxf(1, prrad - 2), ui->bg);
     const char *q = "Discard your changes?"; int qs = (int)fmaxf(1, roundf(pr[3] * 0.13f / PF_CAP)); while (qs > 1 && cv_text_w(q, qs) > pr[2] * 0.9f) qs--;
-    cv_text(cv, pr[0] + (pr[2] - cv_text_w(q, qs)) / 2, pr[1] + pr[3] * 0.27f, q, qs, C_WHITE);
+    cv_text(cv, pr[0] + (pr[2] - cv_text_w(q, qs)) / 2, pr[1] + pr[3] * 0.27f, q, qs, ui->text);
     for (int i = OVE_DISCARD; i <= OVE_KEEP; i++) { float b[4]; ov_ed_button(i, pr, b); cv_button(cv, b, words[i], i == OVE_DISCARD, i == held); }
 }
 // The save picker (overlay_layout.h OVS_*): the menu panel's rows, as front_android.c fills them (dm_save_rows); letters as the menu's (notes a little smaller),
 // each kind of row at one size: the largest at which all its rows' two texts fit
 static void ov_save_panel(const ov_canvas *cv, int st) {
     ov_srow rows[OVM_ROWS]; if (!dm_save_rows(rows)) return;
+    const ov_ui_pal *ui = ov_ui_theme();
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
-    float rh = r[3], rw = r[2], gap = rh * 0.35f, room = rw - rh * 0.3f; int sel = (st >> 4 & 15) - 1, is0 = (int)fmaxf(1, roundf(rh * 0.42f / PF_CAP)), size[OVS_BACK + 1];
+    float rh = r[3], rw = r[2], gap = rh * 0.35f, room = rw - rh * 0.3f, rad = rh * 0.18f; int sel = (st >> 4 & 15) - 1, is0 = (int)fmaxf(1, roundf(rh * 0.42f / PF_CAP)), size[OVS_BACK + 1];
     for (int k = 0; k <= OVS_BACK; k++) size[k] = k == OVS_NOTE ? (int)fmaxf(1, roundf(is0 * 0.8f)) : is0;
     for (int row = 0; row < OVM_ROWS; row++) { const ov_srow *q = &rows[row]; int *s = &size[q->style];
         while (*s > 1 && cv_text_w(q->left, *s) + (q->right[0] ? gap + cv_text_w(q->right, *s) : 0) > room) --*s; }
-    cv_rrect(cv, 0, 0, p[2], p[3], rh * 0.18f, C_BG);
+    cv_rrect(cv, 0, 0, p[2], p[3], rad, ui->border);
+    cv_rrect(cv, 2, 2, p[2] - 2, p[3] - 2, fmaxf(1, rad - 2), ui->bg);
+    cv_rrect(cv, rad, 2, p[2] - rad, 4.5f, 1.0f, ui->gold);
     for (int row = 0; row < OVM_ROWS; row++) {
-        const ov_srow *q = &rows[row]; ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x0 = r[0] + rh * 0.15f, x1 = r[0] + rw - rh * 0.15f;
+        const ov_srow *q = &rows[row]; ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x0 = r[0] + rh * 0.20f, x1 = r[0] + rw - rh * 0.15f;
         if (q->style == OVS_EMPTY) continue;
         int is = size[q->style];
-        if (row == sel) cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, C_HI);
-        if (q->style == OVS_BACK) { cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE); cv_text(cv, r[0] + (rw - cv_text_w(q->left, is)) / 2, cy, q->left, is, C_ACCENT); continue; }
+        if (row == sel) {
+            cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, ui->btn_sel);
+            cv_rrect(cv, r[0], r[1] + rh * 0.14f, r[0] + fmaxf(3.0f, rh * 0.09f), r[1] + rh * 0.86f, 1.5f, ui->gold);
+        }
+        if (q->style == OVS_BACK) {
+            cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE);
+            float bw = fminf(rw * 0.65f, cv_text_w(q->left, is) + rh * 1.1f);
+            float bx0 = r[0] + (rw - bw) / 2, by0 = cy - rh * 0.36f, bx1 = bx0 + bw, by1 = cy + rh * 0.36f;
+            cv_rrect(cv, bx0, by0, bx1, by1, rh * 0.24f, ui->gold);
+            cv_rrect(cv, bx0 + 1.5f, by0 + 1.5f, bx1 - 1.5f, by1 - 1.5f, fmaxf(1, rh * 0.24f - 1.5f), row == sel ? ui->accent : ui->tab_on);
+            cv_text(cv, r[0] + (rw - cv_text_w(q->left, is)) / 2, cy, q->left, is, ui->text);
+            continue;
+        }
         if (q->style == OVS_BUTTON) { float bw = fminf(rw, cv_text_w(q->left, is) + 4 * gap), b[4] = {r[0] + (rw - bw) / 2, cy - rh * 0.34f, bw, rh * 0.68f}; cv_button(cv, b, q->left, 1, row == sel); continue; }
-        cv_text(cv, x0, cy, q->left, is, q->style == OVS_TITLE || row == sel ? C_WHITE : C_DIM);
-        if (q->right[0]) cv_text(cv, x1 - cv_text_w(q->right, is), cy, q->right, is, C_DIM);
-        if (q->style == OVS_TITLE) cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, C_LINE);
+        cv_text(cv, x0, cy, q->left, is, q->style == OVS_TITLE ? ui->gold : row == sel ? ui->text : ui->dim);
+        if (q->right[0]) cv_text(cv, x1 - cv_text_w(q->right, is), cy, q->right, is, ui->dim);
+        if (q->style == OVS_TITLE) cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, ui->border);
     }
 }
 static void ov_panel(int st) {   // the pause menu, the text entry or the layout editor, for menu state st (dm_menu_state), into the panel's rows of the upload buffer
@@ -861,7 +937,7 @@ static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
     for (int i = 0; i < SP_N; i++) {   // the sprites (the knobs are drawn only as sprites, where the finger has them)
         float x = g_ov.sp[i][0], y = g_ov.sp[i][1], r = g_ov.sp[i][2], b[4] = {x, y, r, g_ov.sp[i][3]}; if (!r) continue;
         if (i == SP_DISC) cv_disc(&strip, x, y, r, C_WHITE);
-        else if (i == SP_BLACK || i == SP_WHITE || i == SP_ACCENT) { static const uint8_t k[4] = {0, 0, 0, 255}; cv_rrect(&strip, x - r, y - r, x + r, y + r, 0, i == SP_BLACK ? k : i == SP_WHITE ? C_WHITE : C_ACCENT); }
+        else if (i == SP_BLACK || i == SP_WHITE || i == SP_ACCENT) { static const uint8_t k[4] = {0, 0, 0, 255}; cv_rrect(&strip, x - r, y - r, x + r, y + r, 0, i == SP_BLACK ? k : i == SP_WHITE ? C_WHITE : ov_ui_theme()->accent); }
         else if (OV_CTLS[i].kind == OV_MENU) ov_menu_icon(&strip, &OV_CTLS[i], b);
         else if (OV_CTLS[i].kind == OV_BUTTON) cv_box(&strip, &OV_CTLS[i], b, fminf(b[2], b[3]) * 0.07f, C_WHITE);   // inset as the disc's 0.93
         else ov_circle(px, w, h + sh, x, y, r, 2.5f);
@@ -917,11 +993,13 @@ static void ov_fps(VkCommandBuffer cb, int64_t now) {   // one value a row: FPS,
     if (soc > -100 && soc < 1000) { hot[nr] = soc >= 80; snprintf(rows[nr++], 16, "SOC %dC", soc); }
     if (bat > -100 && bat < 1000) { hot[nr] = bat >= 45; snprintf(rows[nr++], 16, "BAT %dC", bat); }
     float k = (float)g_sext.width / g_ov.w, cw = ov_fps_cell() * k, ch = (float)g_ov.gh * k, m = (float)g_sext.height * 0.02f, pad = ch * 0.2f, lh = ch * 1.1f;
-    float bx = g_ov.sp[SP_BLACK][0], by = g_ov.sp[SP_BLACK][1], gy = (float)(g_ov.h + g_ov.sh + g_ov.ph); size_t wmax = 0;
+    float bx = g_ov.sp[SP_BLACK][0], by = g_ov.sp[SP_BLACK][1], ax = g_ov.sp[SP_ACCENT][0], ay = g_ov.sp[SP_ACCENT][1], gy = (float)(g_ov.h + g_ov.sh + g_ov.ph); size_t wmax = 0;
     for (int r = 0; r < nr; r++) if (strlen(rows[r]) > wmax) wmax = strlen(rows[r]);
-    ov_rect(cb, m, m, m + ch * 0.5f + wmax * cw, m + 2 * pad + ch + (nr - 1) * lh, bx - 2, by - 2, bx + 2, by + 2, 0.45f);
+    float bar_w = fmaxf(3.0f, ch * 0.14f), box_y1 = m + 2 * pad + ch + (nr - 1) * lh;
+    ov_rect(cb, m, m, m + bar_w + ch * 0.45f + wmax * cw, box_y1, bx - 2, by - 2, bx + 2, by + 2, 0.55f);
+    ov_rect(cb, m, m, m + bar_w, box_y1, ax - 2, ay - 2, ax + 2, ay + 2, 0.95f);
     for (int r = 0; r < nr; r++) {
-        float x = m + ch * 0.25f, y = m + pad + r * lh;
+        float x = m + bar_w + ch * 0.22f, y = m + pad + r * lh;
         for (int i = 0; rows[r][i]; i++, x += cw) {
             const char *c = strchr(OV_FPS_CHARS, rows[r][i]); if (!c || rows[r][i] == ' ') continue;
             float u = (float)(c - OV_FPS_CHARS + (hot[r] ? (int)strlen(OV_FPS_CHARS) : 0)) * ov_fps_cell(); ov_rect(cb, x, y, x + cw, y + ch, u, gy, u + ov_fps_cell(), gy + g_ov.gh, 1);
