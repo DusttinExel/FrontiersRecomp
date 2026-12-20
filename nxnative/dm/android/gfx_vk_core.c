@@ -53,7 +53,6 @@ static uint64_t zc_chunk_size(void) {
     uint64_t ram = vk_sys_ram_mb();
     if (ram <= 4608ull) return 16ull << 20;
     if (ram <= 6656ull) return 32ull << 20;
-    if (ram <= 9216ull) return 128ull << 20;
     return 256ull << 20;
 }
 
@@ -1142,7 +1141,8 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
         if (rc < 0 && (rc == -4 || (rc == -1 && atomic_load(&g_zc_broken)) || p->lazy_n + 1 >= LAZY_TRIES)) {
             if (!pool_copied_alloc_auto(&q, size)) {
                 q.lo = lo; q.hi = lo + size;
-                q.baseline = malloc(size);
+                q.baseline = NULL; q.need_baseline = !g_vk_readback_ranges;
+                if (q.need_baseline) q.baseline = malloc(size);
                 q.span = nvn_dirty_span((void *)(uintptr_t)lo, size);
                 if (q.span) nvn_dirty_protect((void *)(uintptr_t)lo, size);
                 memcpy(q.shadow, (const void *)(uintptr_t)lo, size);
@@ -1150,7 +1150,7 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
                 pool_cache_sync(&q, 0, 0, size);
                 q.synced = 1; q.baseline_complete = 0; q.stamp0 = q.stamp = nvn_dirty_now();
                 pthread_rwlock_wrlock(&g_pool_mu);
-                p->buf = q.buf; p->mem = q.mem; p->shadow = q.shadow; p->baseline = q.baseline;
+                p->buf = q.buf; p->mem = q.mem; p->shadow = q.shadow; p->baseline = q.baseline; p->need_baseline = q.need_baseline;
                 p->noncoherent = q.noncoherent; p->span = q.span; p->synced = q.synced;
                 p->baseline_complete = 0; p->stamp0 = q.stamp0; p->stamp = q.stamp;
                 p->zero_copy = 0; p->left = 0;
@@ -1356,13 +1356,16 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
     for (int i = 0; i < g_npool; i++) {
         vkpool_t *p = &g_pool[i]; if (!p->shadow) continue;
         uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo, st = nvn_dirty_now();
-        if (!p->baseline) { p->baseline = malloc(size); if (!p->baseline) die("[RED] [vk] copied-pool baseline allocation failed (%llu bytes)", (unsigned long long)size);
-            p->synced = 0; if (mem_diag_on()) VKLOG("[memdiag] copy-back baseline allocated: %.2f MiB", size / 1048576.0); }
+        if ((p->need_baseline || !g_vk_readback_ranges) && !p->baseline) {
+            p->need_baseline = 1;
+            p->baseline = malloc(size); if (!p->baseline) die("[RED] [vk] copied-pool baseline allocation failed (%llu bytes)", (unsigned long long)size);
+            p->synced = 0; if (mem_diag_on()) VKLOG("[memdiag] copy-back baseline allocated: %.2f MiB", size / 1048576.0);
+        }
         if (!p->span && (p->span = nvn_dirty_span(lo, size))) p->synced = 0;   // tracked only now: copied whole once more, protected
         if (!p->synced || !p->span) {   // untracked: every sync copies all of it, as before
             if (diag) { int reason = !p->synced ? 0 : 1; reason_count[reason]++; reason_bytes[reason] += size; }
             if (p->span) SYNC_MEASURE(1, size, nvn_dirty_protect(lo, size));
-            SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size)); SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size)); pool_cache_sync(p, 0, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
+            SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size)); if (p->baseline) SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size)); pool_cache_sync(p, 0, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
         // judged against the sync before the last: a write whose fault took its generation before the last sync's stamp but stored it after that sync looked
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
         uint64_t first = size, last = 0;
@@ -1373,11 +1376,11 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             SYNC_MEASURE(1, n, nvn_dirty_protect(lo + off, n));
             SYNC_MEASURE(2, n, memcpy(p->shadow + off, lo + off, n)); g_sync_bytes += n;
             if (off < first) first = off; last = off + n;
-            if (p->baseline_complete) SYNC_MEASURE(3, n, memcpy(p->baseline + off, p->shadow + off, n));
+            if (p->baseline && p->baseline_complete) SYNC_MEASURE(3, n, memcpy(p->baseline + off, p->shadow + off, n));
         }
         // A full merge already refreshed the baseline; only uploaded blocks changed. A pool synced again with no merge since (no completion) takes a full snapshot.
         if (diag) { ns[0] += mem_diag_ns() - scan_start - (ns[1] + ns[2] + ns[3] - work_start); amount[0] += size; }
-        if (!p->baseline_complete) {
+        if (p->baseline && !p->baseline_complete) {
             if (diag) { int reason = p->flags & 0x2 ? 2 : 3; reason_count[reason]++; reason_bytes[reason] += size; }
             SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size));
         }
@@ -1432,6 +1435,28 @@ static uint64_t pool_merge_back(vkpool_t *p, uint64_t lo, uint64_t hi) {
     int diag = mem_diag_on(); uint64_t t = diag ? mem_diag_ns() : 0;
     uint64_t bytes = 0;
     uint8_t after[4096];
+    if (!p->baseline) {
+        p->need_baseline = 1;
+        // No baseline yet (GPU never wrote to this pool before): only copy back explicitly tracked subranges,
+        // and force a full baseline snapshot on the next sync for future submissions.
+        if (lo == p->lo && hi == p->hi) {
+            p->synced = 0;
+            if (diag) mem_diag_note(5, t, 0);
+            return 0;
+        }
+        for (uint64_t off = lo - p->lo, end = hi - p->lo; off < end; ) {
+            size_t n = end - off < sizeof after ? (size_t)(end - off) : sizeof after;
+            memcpy(after, p->shadow + off, n);
+            uint8_t *dst = (uint8_t *)(uintptr_t)(p->lo + off);
+            dm_guest_write_prepare(dst, n);
+            memcpy(dst, after, n);
+            bytes += n;
+            off += n;
+        }
+        p->synced = 0;
+        if (diag) mem_diag_note(5, t, hi - lo);
+        return bytes;
+    }
     // A whole-pool copy overwrote new CPU data even outside GPU writes (reproduced with independent bytes in one cache line).
     for (uint64_t off = lo - p->lo, end = hi - p->lo; off < end; ) {
         size_t n = end - off < sizeof after ? (size_t)(end - off) : sizeof after;
@@ -1469,11 +1494,11 @@ static void pools_copy_back(const struct vksub *s) {
             pool_cache_sync(p, 1, first, last);
             if (diag && p->noncoherent) { invalidate_ns += mem_diag_ns() - start; invalidate_calls++; invalidate_bytes += last - first; }
         }
-        if (!(p->flags & 0x2) && !s->readback_ranges) { bytes += pool_merge_back(p, p->lo, p->hi); p->baseline_complete = 1; continue; }
+        if (!(p->flags & 0x2) && !s->readback_ranges) { bytes += pool_merge_back(p, p->lo, p->hi); p->baseline_complete = p->baseline != NULL; continue; }
         // The baseline stays complete after a merge of the tracked ranges, for NVN CPU_UNCACHED pools too after a submission with an unknown writer: those pools
         // trust the tracked ranges, as before the baseline (an untracked GPU write stays in the GPU copy only and is merged with a later tracked range over it).
         // Taking a full snapshot at the next sync instead copied the whole pool before every submission: Unicorn Overlord's 860 MB CPU_UNCACHED pool, as before
-        p->baseline_complete = 1;
+        p->baseline_complete = p->baseline != NULL;
         for (int k = 0; k < s->ngw; k++) { uint64_t lo = s->gw[k].lo > p->lo ? s->gw[k].lo : p->lo, hi = s->gw[k].hi < p->hi ? s->gw[k].hi : p->hi;
             if (lo < hi) bytes += pool_merge_back(p, lo, hi); } }
     pthread_rwlock_unlock(&g_pool_mu);
@@ -1873,10 +1898,11 @@ int vk_persist_pool_rotate(void) {
 }
 int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceSize *off) {
     if (!data || n > PDRV_MAX_BYTES) return 0;
+    const uint32_t max_slots = vk_sys_ram_mb() <= 4608ull ? (PDRV_SLOTS / 2u) : PDRV_SLOTS;
     typeof(g_pp[0]) *p = &g_pp[g_pp_cur];
     if (p->pdrv_bad) return 0;
     if (!p->pdrv_buf) {
-        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)PDRV_SLOTS * 0x1000,
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)max_slots * 0x1000,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
         VkDeviceMemory m = VK_NULL_HANDLE; void *map = NULL; uint8_t *cpu = NULL; VkMemoryRequirements rq;
         if (vkCreateBuffer(V.dev, &bi, NULL, &p->pdrv_buf)) { p->pdrv_bad = 1; return 0; }
@@ -1884,7 +1910,7 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size,
             vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
         if (vkAllocateMemory(V.dev, &ai, NULL, &m) || vkBindBufferMemory(V.dev, p->pdrv_buf, m, 0) ||
-            vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map) || !(cpu = malloc(PDRV_SLOTS * PDRV_MAX_BYTES))) {
+            vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map) || !(cpu = malloc((size_t)max_slots * PDRV_MAX_BYTES))) {
             (void)map;
             if (m) vkFreeMemory(V.dev, m, NULL);
             vkDestroyBuffer(V.dev, p->pdrv_buf, NULL);
@@ -1898,7 +1924,7 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
         unsigned b = (slot + step) & (PDRV_HT - 1);
         int16_t idx = p->pdrv_ht[b];
         if (idx < 0) {
-            if (p->pdrv_n >= PDRV_SLOTS) return 0;
+            if (p->pdrv_n >= max_slots) return 0;
             int16_t ni = (int16_t)p->pdrv_n++;
             uint8_t *dst = p->pdrv_map + (size_t)ni * 0x1000;
             memcpy(dst, data, n); memset(dst + n, 0, 0x1000 - n);
@@ -1920,9 +1946,9 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
 VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout l) {
     const uint32_t *need = dsl_need_lookup(l);
     int low4 = vk_sys_ram_mb() <= 4608ull;
-    uint32_t max_sets = low4 ? (P_DP_SETS / 2u) : P_DP_SETS;
+    uint32_t max_sets = low4 ? (P_DP_SETS / 4u) : P_DP_SETS;
     uint32_t cap[10];
-    for (int t = 0; t < 10; t++) cap[t] = low4 ? (P_DP_CAP[t] / 2u) : P_DP_CAP[t];
+    for (int t = 0; t < 10; t++) cap[t] = low4 ? (P_DP_CAP[t] / 4u) : P_DP_CAP[t];
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!g_pp[g_pp_cur].pool) g_pp[g_pp_cur].pool = create_descriptor_pool(max_sets, cap);
         int fits = g_pp[g_pp_cur].sets < max_sets;
@@ -2002,12 +2028,13 @@ static VkMemoryBarrier2 full_barrier(void) {
 }
 static _Thread_local VkCommandBuffer tl_bar_cb;
 static _Thread_local int tl_bar_state;   // 0 = dirty/active pass or unknown, 1 = full ALL_COMMANDS barrier, 2 = graphics pass just ended (SSBO/storage possible), 3 = clean graphics pass just ended, 4 = compute dispatch just ended, 5 = transfer writes just ended
+static _Thread_local int tl_bar_compute_need;   // set when an explicit NVN barrier occurs while tl_bar_state == 4
 static int narrow_bar_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_VK_NARROW_BAR"); on = !(e && !atoi(e)); }
     return on;
 }
-void vk_barrier_dirty(void) { tl_bar_cb = VK_NULL_HANDLE; tl_bar_state = 0; }
+void vk_barrier_dirty(void) { tl_bar_cb = VK_NULL_HANDLE; tl_bar_state = 0; tl_bar_compute_need = 0; }
 void vk_barrier_gfx_pass_end_ex(VkCommandBuffer cb, int wmem) {
     tl_bar_cb = cb;
     tl_bar_state = (!wmem && narrow_bar_on()) ? 3 : 2;
@@ -2016,7 +2043,7 @@ void vk_barrier_gfx_pass_end(VkCommandBuffer cb) { vk_barrier_gfx_pass_end_ex(cb
 void vk_img_barrier_all(VkCommandBuffer cb) {
     VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
-    tl_bar_cb = cb; tl_bar_state = 1;
+    tl_bar_cb = cb; tl_bar_state = 1; tl_bar_compute_need = 0;
 }
 void vk_img_barrier_lrz(VkCommandBuffer cb, int write) {
     if (!narrow_bar_on()) { vk_img_barrier_all(cb); return; }
@@ -2048,6 +2075,7 @@ void vk_img_barrier_nvn(VkCommandBuffer cb, int32_t bits) {
         // ORDER_INDIRECT_DATA (0x08), INVALIDATE_TEXTURE (0x10), INVALIDATE_SHADER (0x20),
         // or INVALIDATE_ZCULL (0x80) after a clean graphics pass upgrades to state 2 (ALL_GRAPHICS).
         if (tl_bar_state == 3 && (bits & (0x08 | 0x10 | 0x20 | 0x80))) tl_bar_state = 2;
+        if (tl_bar_state == 4) tl_bar_compute_need = 1;
         return;
     }
     vk_img_barrier_all(cb);
@@ -2078,9 +2106,13 @@ void vk_barrier_compute_before(VkCommandBuffer cb, int indirect) {
         return;
     }
     if (cb == tl_bar_cb && tl_bar_state == 4) {
+        if (!indirect && !tl_bar_compute_need) {
+            tl_bar_cb = cb; tl_bar_state = 0;
+            return;
+        }
         VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, dst_ac};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_st, 0, 1, &b, 0, NULL, 0, NULL);
-        tl_bar_cb = cb; tl_bar_state = 0;
+        tl_bar_cb = cb; tl_bar_state = 0; tl_bar_compute_need = 0;
         return;
     }
     if (cb == tl_bar_cb && tl_bar_state == 5) {
@@ -2094,7 +2126,7 @@ void vk_barrier_compute_before(VkCommandBuffer cb, int indirect) {
 }
 void vk_barrier_compute_after(VkCommandBuffer cb) {
     if (!narrow_bar_on()) { vk_img_barrier_all(cb); return; }
-    tl_bar_cb = cb; tl_bar_state = 4;
+    tl_bar_cb = cb; tl_bar_state = 4; tl_bar_compute_need = 0;
 }
 void vk_barrier_transfer_before(VkCommandBuffer cb) {
     if (!narrow_bar_on()) { vk_img_barrier_dedup(cb); tl_bar_state = 0; return; }
@@ -2142,7 +2174,7 @@ void vk_barrier_present(VkCommandBuffer cb, int use_cas) {
         use_cas ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1, &b, 0, NULL, 0, NULL);
 }
-void vk_img_barrier_pass(VkCommandBuffer cb) {
+void vk_img_barrier_pass_ex(VkCommandBuffer cb, int need_vs) {
     if (cb == tl_bar_cb && tl_bar_state == 1) { tl_bar_state = 0; return; }
     if (cb == tl_bar_cb && tl_bar_state == 5) {
         VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2179,12 +2211,13 @@ void vk_img_barrier_pass(VkCommandBuffer cb) {
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+        VkPipelineStageFlags dst_st = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (need_vs) dst_st |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
         vkCmdPipelineBarrier(cb,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0, 1, &b, 0, NULL, 0, NULL);
+            dst_st, 0, 1, &b, 0, NULL, 0, NULL);
         tl_bar_cb = cb; tl_bar_state = 0;
         return;
     }
@@ -2202,6 +2235,7 @@ void vk_img_barrier_pass(VkCommandBuffer cb) {
     vk_img_barrier_all(cb);
     tl_bar_state = 0;
 }
+void vk_img_barrier_pass(VkCommandBuffer cb) { vk_img_barrier_pass_ex(cb, 1); }
 void vk_gpu_wrote(uint64_t a, uint64_t n);
 static int pool_copy_pair_spans(VkCommandBuffer cb, const vkbuf_span *src, unsigned ns,
                                 const vkbuf_span *dst, unsigned nd) {

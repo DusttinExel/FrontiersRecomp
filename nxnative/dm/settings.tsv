@@ -38,6 +38,9 @@ DM_FPS_TARGET	int		profile	?	hle_fpslock.c loader.c	the frame rate the game is h
 DM_FS	str		debug	?	main.c	
 DM_FSLOG	str		debug	?	hle_fs.c	line-buffered: runs end at the time-limit alarm or a crash, which never flush stdio
 DM_FSLOG_HASH	str		debug	?	hle_fs.c	DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
+DM_FS_PLAIN_SWAP	bool		debug	start	darwin_compat.c	how two directories are swapped (a save commit, a save import): `1` three plain renames through `<to>.swp`, `0` renameat2's exchange in one step; unset, the exchange but on a kernel before 4.14 (GitHub issue #664: a Snapdragon 845 phone froze as a whole at its first save commit)
+DM_FS_RO_DIRCOUNT_ONCE	bool	0	profile	start	hle_fs.c	1 = GetDirectoryEntryCount counts a directory handle of a read-only mount once and keeps the answer (a game that asks before every entry it reads: Atelier Ryza 1 and 2 from an SD card RomFS); 0 (default) = count on every call
+DM_FS_RO_DIRFD	bool	0	profile	start	hle_fs.c	1 = on a read-only mount, OpenFile (read-only) and OpenDirectory open the name relative to its directory kept open, GetEntryType answers from the name index's d_type, GetDirectoryEntryCount uses d_type or fstatat: no host path walk per call (Atelier Ryza 1 and 2 from an SD card RomFS, where each path component is a FUSE lookup); 0 (default) = whole host paths
 DM_FULLSCREEN	str		debug,ios	?	front_mac.m	start in fullscreen
 DM_GAMEPATCH_FPS	int		app	start	loader.c	Sonic X Shadow Generations verified in-memory frame pacing patch: 30, 60 or 120 fps
 DM_GAME_ARGS_ADD	str		debug	start	main.c	more arguments after the profile's `game_args`, split at spaces: an engine's own options tried without a new port. A shipping Unreal build ignores `-dpcvars=` and `-ini:` (Final Fantasy Resonance: `r.ScreenPercentage=25` changed nothing)
@@ -229,6 +232,23 @@ DM_SXS_FAST_AO	bool	1	profile	start	gfx_vk_shader.c	Sonic X Shadow Generations: 
 DM_SXS_FAST_SSSS	bool	1	profile	start	gfx_vk_shader.c gfx_vk_exec.c	Sonic X Shadow Generations: bypass the two expensive SSSS skin-blur passes by combining diffuse+specular directly in tiled deferred compute
 DM_SXS_GBUF_UNORM8	bool	1	profile	start	gfx_vk_shader.c	Sonic X Shadow Generations: fix MRT G-buffer UNORM8 material flag rounding (+0.5 -> +0.0) and Trunc(*255) -> RoundEven(*255) decode
 DM_SXS_QUALITY	int	2	profile	live	front_android.c loader.c	Sonic X Shadow Generations: graphics preset (0 = Low (all 4 shadow jobs off, bloomScale=0, scatter/height-fog/refl/decals/RLR/SSAO/SSSS off), 1 = Medium (512x512x2 shadows, bloom on, RLR/SSAO/SSSS off), 2 = High (stock 1024x1024x4 + all FX); auto-Low on < 2600 MHz SoCs)
+DM_SXS_SHADOWS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect shadow override: -1/auto = follow preset, 0 = Off, 1 = Low (512), 2 = High (1024)
+DM_SXS_BLOOM	int	-1	profile	live	front_android.c loader.c	SXSG per-effect bloom override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SSAO	int	-1	profile	live	front_android.c loader.c	SXSG per-effect SSAO / Sonic Blur override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_REFL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect reflections override: -1/auto = follow preset, 0 = Off, 1 = Planar, 2 = Full
+DM_SXS_LIGHTS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect local point/spot lights override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_FOG	int	-1	profile	live	front_android.c loader.c	SXSG per-effect fog/decals/clouds override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SSR	int	-1	profile	live	front_android.c loader.c	SXSG per-effect screen-space reflections (RLRJob) override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_PLANAR	int	-1	profile	live	front_android.c loader.c	SXSG per-effect planar reflections / Sonic FXAA override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_GODRAYS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect godrays override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_LIGHT_SHAD	int	-1	profile	live	front_android.c loader.c	SXSG per-effect local light shadows override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_CLOUDS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect cloud shadows override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_DECALS	int	-1	profile	live	front_android.c loader.c	SXSG per-effect deferred decals override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_OCCL	int	-1	profile	live	front_android.c loader.c	SXSG per-effect occlusion capsules override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_SCATTER	int	-1	profile	live	front_android.c loader.c	SXSG per-effect light scattering override: -1/auto = follow preset, 0 = Off, 1 = On
+DM_SXS_CASCADES	int	-1	profile	live	front_android.c loader.c	Shadow Generations shadow cascade count override: -1/auto = follow preset, 1 / 2 / 4 cascades
+DM_VK_SHARP_OVERRIDE	str	auto	profile	live	front_android.c gfx_vk_present.c	Override SGSR/FSR 1.0 sharpening strength (auto or 0.00..1.00) without switching upscaler mode
+DM_VK_AF	float		profile	start	front_android.c gfx_vk_tex.c	Anisotropic filtering cap (auto or 1..16)
 DM_SXS_TILE_SUBGROUP	str	auto	profile	start	gfx_vk_core.c	Auto: require subgroup 64 for Shadow tiled deferred 8x8 compute shaders on Adreno GPUs reporting subgroupSize 128; 0 restores driver choice
 DM_SYMCHECK	str		debug	?	loader.c	
 DM_SYSDATA	str		porter	?	hle_fs.c hle_sdk16.c	the system data folder (firmware titles the porter extracted)
@@ -255,14 +275,15 @@ DM_TOUCH_LOG	str		debug	?	hle_touch.c	DM_TOUCH_LOG=1 also logs each gesture entr
 DM_UDC_SELFTEST	str		debug,ios	?	nvn_mtl.m	
 DM_VK_ASYNC_PIPE	bool	1	profile	live	gfx_vk_exec.c	0 = new pipelines are built on the replay thread, not in the background
 DM_VK_BC_CPU_HALF	bool	0	profile	start	gfx_vk_tex.c	downsample >=512 CPU-decoded BC textures 2x2 on GPUs without hardware BC (auto-enabled on <=4.5 GiB RAM)
-DM_VK_BC_DRAW	int	0	profile	start	gfx_vk_tex.c	BC texture stand-in mode for drivers without BC: 0 = off
+DM_VK_BC_DRAW	int	0	profile	start	gfx_vk_tex.c	a BC texture the game draws blocks into through an uncompressed view (one texel a block, as a GPU encoder writes) gets a stand-in image in that view's format, sized in blocks, that its passes draw into: 0 = off (draws go into the image itself), 1 = 3D textures only, 2 = every BC texture. Blocks go back into the image after each pass; on a device without BC textures (PowerVR) BC1-BC5 are decoded into its CPU-decoded image on the GPU (shaders/bcdec.comp), with the stand-in seeded once from guest memory, so a GPU copy into the image (at any time) or a CPU upload after its first pass is undone where a pass leaves blocks uncovered. BC6H and BC7 there keep the direct path. Breath of the Wild's teleport noise needs it
 DM_VK_BIND_DUMP	str		debug	start	gfx_vk_exec.c	writes the storage of the texture that binding of that pixel shader really resolved to (at most 8 files) to `$DM_ROOT/bind_<fs>_b<binding>_<w>x<h>_f<format>_s<serial>.bin` (the current folder when `DM_ROOT` is unset); slots alone are polluted by stale entries of earlier draws
 DM_VK_CAPTURE	str		debug,ios	?	hle_vk.m	
 DM_VK_CAS	bool	1	profile	live	gfx_vk_present.c	AMD FidelityFX CAS 1.0 single-pass upscaling and sharpening merged with overlay on present (0 = legacy blit)
 DM_VK_CAS_SHARP	float	0.35	profile	live	gfx_vk_present.c	CAS sharpening strength when upscaling (0.0..1.0, default 0.35)
 DM_VK_CB_DRAWS	int	128	profile	live	gfx_vk_exec.c	split the frame into command buffers every N draws (128), only before passes with a new depth image; `0` = never
+DM_VK_COMPUTE_CRASH_SKIP	bool		debug	start	gfx_vk_exec.c	`0`: the list of compute shaders whose pipeline compile crashed the driver in an earlier run (DM_ROOT/vk_compute_crashed.txt, written by the crash handler; GitHub issue #64) is not read, so each is compiled again; default: a listed shader is not made ahead and its dispatches are left out
 DM_VK_COMPUTE_WARM_ALL	bool	0	debug	start	gfx_vk_exec.c	warm every bundle compute shader instead of recorded dispatches
-DM_VK_COMPUTE_WARM_MAX	int		debug	?	gfx_vk_exec.c	
+DM_VK_COMPUTE_WARM_MAX	int	256	profile	start	gfx_vk_exec.c	the most compute shaders a bundle may have for their pipelines (without integer-texel variants) to be made ahead on a background thread at the first submission; a bundle with more gets none (Monster Hunter Rise's 4096 held ~550 MB more and ran a Retroid Pocket 5 out of GPU memory)
 DM_VK_CPU_READY	bool		debug	?	gfx_vk_exec.c	
 DM_VK_CRUMBS	bool		debug	start	gfx_vk_exec.c	for a device lost (GPU hang): each pass end and dispatch writes its number into host-visible memory after a full barrier; when the device is lost the log names the last work the GPU finished and the passes after it, with their shaders. Slows the GPU
 DM_VK_DBG_DRAW	int		debug	start	gfx_vk_exec.c	bisection aids: skip command kinds; 1 no draw calls, 2 no vertex buffers, 4 no descriptor sets
@@ -348,6 +369,7 @@ DM_VK_SAMP_LOG	bool		debug	live	gfx_vk_exec.c gfx_vk_tex.c	log the next n sample
 DM_VK_SCRATCH_MB	bool		debug	?	gfx_vk_core.c	
 DM_VK_SETSPLIT	bool	0	profile	?	gfx_vk_exec.c	1 = a descriptor set change may split the command buffer
 DM_VK_SHADERS	str		app	?	gfx_vk_shader.c	the shader bundle (shaders.dmsv); default: the files folder's
+DM_VK_STRIP_UV_NAN	bool	1	profile	start	gfx_vk_shader.c	strip Ryujinx OpIsNan+OpSelect(0,uv) guards before OpImage* texture samples to unlock Mali V2T and cut ALU (0 = keep)
 DM_VK_SHOT	str		debug	start	gfx_vk_present.c	headless runs: save those presents (`DM_VK_SHOT_DIR`)
 DM_VK_SHOTS	bool		debug	live	gfx_vk_present.c	save each of the next N presented frames as `frame_<n>.ppm` in the files folder (logs "frame shots: presents a to b")
 DM_VK_SHOT_DIR	str		debug	?	gfx_vk_present.c	

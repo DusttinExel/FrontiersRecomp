@@ -17,6 +17,7 @@
 // spv_size: 0 = the SPIR-V is stored as it is (spv_len bytes; every version 1 entry), else a zstd frame of spv_len bytes that decompresses to spv_size (version 2)
 typedef struct __attribute__((packed)) { uint64_t key; uint32_t stage, spv_off, spv_len, refl_off, refl_len, spv_size; } bent;
 static const uint8_t *g_bundle; static uint32_t g_nent; static const bent *g_ent;
+static int g_bundle_vs_reads_mem = -1;
 // Validate only the index before publishing pointers into the mapping. Payloads
 // and reflection headers stay untouched until their shader is requested.
 void vk_shaders_open(const char *path) {
@@ -36,6 +37,7 @@ void vk_shaders_open(const char *path) {
         raw += e->spv_size ? e->spv_size : e->spv_len; stored += e->spv_len; nz += e->spv_size != 0; }
     if (bad) { VKLOG("[RED] %s: invalid shader index (%u bad records, %u shaders, %llu bytes): nothing will be drawn", path, bad, n, (unsigned long long)sz); munmap((void *)b, (size_t)sz); return; }
     g_bundle = b; g_nent = n; g_ent = t;
+    __atomic_store_n(&g_bundle_vs_reads_mem, -1, __ATOMIC_RELEASE);
     if (vk_sys_ram_mb() <= 9216ull) madvise((void *)b, (size_t)sz, MADV_RANDOM);
     VKLOG("shader bundle %s: version %u, %u shaders (%u zstd-compressed), %.1f MB; SPIR-V %.1f MB stored, %.1f MB decompressed", path, ver, n, nz, sz / 1048576.0, stored / 1048576.0, raw / 1048576.0);
 }
@@ -59,6 +61,41 @@ static const bent *find(uint64_t key) {
     return NULL;
 }
 int vk_shader_stage(uint64_t key) { bundle_auto(); const bent *e = g_bundle ? find(key) : NULL; return e ? (int)e->stage : -1; }   // the NVN stage the bundle has this shader as
+static int bind_reads_mem_vs(uint8_t k) {
+    return k == RK_SBUF || k == RK_UBO_PTR || k == RK_SBUF_UBO || k == RK_TEX || k == RK_TBUF ||
+           k == RK_IMG || k == RK_IMG_TBUF || k == RK_TEX_C2A || k == RK_TEX_UBO ||
+           k == RK_TBUF_UBO || k == RK_IMG_UBO || k == RK_TEXD || k == RK_UNKNOWN;
+}
+static int bent_vs_reads_mem(const bent *e) {
+    uint32_t roff = 0, rlen = 0;
+    memcpy(&roff, &e->refl_off, 4); memcpy(&rlen, &e->refl_len, 4);
+    if (rlen < 20) return 1;
+    const uint8_t *r = g_bundle + roff; uint32_t nbind = 0; memcpy(&nbind, r, 4);
+    if (20 + 20ull * nbind > rlen) return 1;
+    const dmsv_bind *b = (const dmsv_bind *)(r + 20);
+    for (uint32_t i = 0; i < nbind; i++) if (bind_reads_mem_vs(b[i].kind)) return 1;
+    return 0;
+}
+int vk_bundle_any_vs_reads_mem(void) {
+    bundle_auto();
+    int v = __atomic_load_n(&g_bundle_vs_reads_mem, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    if (!g_bundle) return 1;
+    int any = 0;
+    for (uint32_t i = 0; i < g_nent; i++) {
+        uint32_t st = 0; memcpy(&st, &g_ent[i].stage, 4);
+        if (st == 0 && bent_vs_reads_mem(&g_ent[i])) { any = 1; break; }
+    }
+    __atomic_store_n(&g_bundle_vs_reads_mem, any, __ATOMIC_RELEASE);
+    return any;
+}
+int vk_shader_vs_reads_mem_key(uint64_t key) {
+    bundle_auto();
+    const bent *e = g_bundle ? find(key) : NULL;
+    if (!e) return 0;
+    uint32_t st = 0; memcpy(&st, &e->stage, 4);
+    return st == 0 ? bent_vs_reads_mem(e) : 0;
+}
 // A shader's SPIR-V as the host's own copy (patched at module creation, then kept for the variants: vkshader_t spv), copied out of the mapping or decompressed from its zstd
 // frame. Called outside g_sh_mu: the replay thread looks its shaders up under that lock while the prewarm threads make theirs. Decompression contexts (94 KB each) are kept
 // for the next shader, one per thread decompressing at once. NULL, logged, when the module is not SPIR-V of its entry's length
@@ -523,6 +560,307 @@ static uint32_t *spv_shadow_fix_cc_loop(uint32_t *w, uint32_t *nw_io, uint64_t k
     return w;
 }
 
+// Clamp dynamic indices into Private/Function-scope arrays (OpVariable Private/Function)
+// to [0 .. N-1]. On Arm Mali, out-of-bounds Private/Function-array accesses index past the
+// per-core TLS region and raise GROUP_ERROR_FATAL TRANSLATION_FAULT_0 (0x2c0) (e.g., 516
+// Sonic shaders with uint[8] including Chemical Plant's ae6b9c6e262d5a7a and 0161d87252894c03,
+// plus 4 Shadow shaders with length 132).
+static uint32_t *spv_clamp_fn_array_idx(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    if (!w || !nw_io || *nw_io < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t nw = *nw_io, bound = w[3], first_fn = 0, bool_ty = 0;
+    uint8_t *is_i32 = calloc(bound, 1);
+    uint8_t *is_const = calloc(bound, 1);
+    uint32_t *const_val = calloc(bound, sizeof(uint32_t));
+    uint32_t *res_ty = calloc(bound, sizeof(uint32_t));
+    uint32_t *arr_len = calloc(bound, sizeof(uint32_t));
+    uint32_t *ptr_fn_arr_len = calloc(bound, sizeof(uint32_t));
+    uint32_t *fn_var_len = calloc(bound, sizeof(uint32_t));
+    if (!is_i32 || !is_const || !const_val || !res_ty || !arr_len || !ptr_fn_arr_len || !fn_var_len) goto cleanup;
+
+    uint32_t n_dyn = 0, need_bool = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (!first_fn && op == 54) first_fn = i;
+        if (op == 20 && wc == 2) bool_ty = w[i + 1];
+        else if (op == 21 && wc >= 4 && w[i + 1] < bound && w[i + 2] == 32) is_i32[w[i + 1]] = 1;
+        else if (op == 43 && wc >= 4 && w[i + 2] < bound) {
+            is_const[w[i + 2]] = 1;
+            const_val[w[i + 2]] = w[i + 3];
+            res_ty[w[i + 2]] = w[i + 1];
+        } else if (op == 28 && wc >= 4 && w[i + 1] < bound && w[i + 3] < bound && is_const[w[i + 3]]) {
+            arr_len[w[i + 1]] = const_val[w[i + 3]];
+        } else if (op == 32 && wc >= 4 && w[i + 1] < bound && (w[i + 2] == 6 || w[i + 2] == 7) &&
+                   w[i + 3] < bound && arr_len[w[i + 3]] > 0) {
+            ptr_fn_arr_len[w[i + 1]] = arr_len[w[i + 3]];
+        } else if (op == 59 && wc >= 4 && w[i + 2] < bound && (w[i + 3] == 6 || w[i + 3] == 7) &&
+                   w[i + 1] < bound && ptr_fn_arr_len[w[i + 1]] > 0) {
+            fn_var_len[w[i + 2]] = ptr_fn_arr_len[w[i + 1]];
+        } else if ((op == 65 || op == 66) && wc >= 5 && w[i + 2] < bound) {
+            res_ty[w[i + 2]] = w[i + 1];
+            if (w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 && w[i + 4] < bound &&
+                !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+                uint32_t N = fn_var_len[w[i + 3]];
+                if ((N & (N - 1u)) != 0) need_bool = 1;
+                n_dyn++;
+            }
+        } else if ((op == 1 || op == 12 || op == 55 || op == 57 ||
+                   (op >= 59 && op <= 245 && op != 62 && op != 63 && op != 64 &&
+                    !(op >= 71 && op <= 75) && op != 99 && op != 224 && op != 225 && op != 226)) &&
+                   wc >= 3 && w[i + 2] < bound) {
+            res_ty[w[i + 2]] = w[i + 1];
+        }
+        i += wc;
+    }
+    if (!n_dyn || !first_fn) goto cleanup;
+
+    uint32_t new_bound = bound;
+    int emit_bool = (need_bool && !bool_ty);
+    if (emit_bool) bool_ty = new_bound++;
+
+    // Collect only the distinct (ity, val) constants needed for clamping dynamic accesses.
+    typedef struct { uint32_t ty, val, id; int is_new; } spv_clamp_ctab_t;
+    spv_clamp_ctab_t ctab[64];
+    int nctab = 0;
+    for (uint32_t i = first_fn; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if ((op == 65 || op == 66) && wc >= 5 && w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 &&
+            w[i + 4] < bound && !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+            uint32_t N = fn_var_len[w[i + 3]], ity = res_ty[w[i + 4]];
+            uint32_t need_vals[2] = {0, 0}; int nn = 0;
+            if ((N & (N - 1u)) == 0) { need_vals[nn++] = N - 1u; }
+            else { need_vals[nn++] = N; need_vals[nn++] = 0u; }
+            for (int v = 0; v < nn; v++) {
+                int found = 0;
+                for (int k = 0; k < nctab; k++) {
+                    if (ctab[k].ty == ity && ctab[k].val == need_vals[v]) { found = 1; break; }
+                }
+                if (!found && nctab < 64) {
+                    ctab[nctab++] = (spv_clamp_ctab_t){ity, need_vals[v], 0u, 0};
+                }
+            }
+        }
+        i += wc;
+    }
+    if (!nctab) goto cleanup;
+
+    // Match against existing global OpConstants, allocating new IDs only for missing ones.
+    for (uint32_t i = 5; i < first_fn;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > first_fn) break;
+        if (op == 43 && wc >= 4 && w[i + 1] < bound && is_i32[w[i + 1]]) {
+            for (int k = 0; k < nctab; k++) {
+                if (ctab[k].id == 0u && ctab[k].ty == w[i + 1] && ctab[k].val == w[i + 3]) {
+                    ctab[k].id = w[i + 2];
+                    ctab[k].is_new = 0;
+                }
+            }
+        }
+        i += wc;
+    }
+    uint32_t n_new_consts = 0;
+    for (int k = 0; k < nctab; k++) {
+        if (ctab[k].id == 0u) {
+            ctab[k].id = new_bound++;
+            ctab[k].is_new = 1;
+            n_new_consts++;
+        }
+    }
+
+    uint32_t *out = malloc((size_t)(nw + 16u + n_new_consts * 4u + n_dyn * 11u) * sizeof(uint32_t));
+    if (!out) goto cleanup;
+    memcpy(out, w, 5 * sizeof(uint32_t));
+    uint32_t o = 5, n_clamped = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (i == first_fn) {
+            if (emit_bool) {
+                out[o++] = (2u << 16) | 20u;
+                out[o++] = bool_ty;
+            }
+            for (int k = 0; k < nctab; k++) if (ctab[k].is_new) {
+                out[o++] = (4u << 16) | 43u;
+                out[o++] = ctab[k].ty;
+                out[o++] = ctab[k].id;
+                out[o++] = ctab[k].val;
+            }
+        }
+        if ((op == 65 || op == 66) && wc >= 5 && w[i + 3] < bound && fn_var_len[w[i + 3]] > 0 &&
+            w[i + 4] < bound && !is_const[w[i + 4]] && res_ty[w[i + 4]] < bound && is_i32[res_ty[w[i + 4]]]) {
+            uint32_t N = fn_var_len[w[i + 3]], idx = w[i + 4], ity = res_ty[idx];
+            uint32_t clamped_id = 0;
+            if ((N & (N - 1u)) == 0) {
+                uint32_t mask_id = 0;
+                for (int k = 0; k < nctab; k++) if (ctab[k].ty == ity && ctab[k].val == N - 1u) { mask_id = ctab[k].id; break; }
+                if (mask_id) {
+                    clamped_id = new_bound++;
+                    out[o++] = (5u << 16) | 199u; // OpBitwiseAnd
+                    out[o++] = ity; out[o++] = clamped_id; out[o++] = idx; out[o++] = mask_id;
+                }
+            } else {
+                uint32_t n_id = 0, z_id = 0;
+                for (int k = 0; k < nctab; k++) {
+                    if (ctab[k].ty == ity && ctab[k].val == N) n_id = ctab[k].id;
+                    if (ctab[k].ty == ity && ctab[k].val == 0u) z_id = ctab[k].id;
+                }
+                if (n_id && z_id) {
+                    uint32_t cmp_id = new_bound++;
+                    clamped_id = new_bound++;
+                    out[o++] = (5u << 16) | 176u; // OpULessThan
+                    out[o++] = bool_ty; out[o++] = cmp_id; out[o++] = idx; out[o++] = n_id;
+                    out[o++] = (6u << 16) | 169u; // OpSelect
+                    out[o++] = ity; out[o++] = clamped_id; out[o++] = cmp_id; out[o++] = idx; out[o++] = z_id;
+                }
+            }
+            memcpy(out + o, w + i, wc * sizeof(uint32_t));
+            if (clamped_id) {
+                out[o + 4] = clamped_id;
+                n_clamped++;
+            }
+            o += wc;
+        } else {
+            memcpy(out + o, w + i, wc * sizeof(uint32_t));
+            o += wc;
+        }
+        i += wc;
+    }
+    out[3] = new_bound;
+    free(w); w = out; *nw_io = o;
+    if (n_clamped) {
+        static int logged;
+        if (logged++ < 8) VKLOG("Mali TLS guard: shader %016llx clamped %u dynamic Private/Function-array index(es)", (unsigned long long)key, n_clamped);
+    }
+
+cleanup:
+    free(is_i32); free(is_const); free(const_val); free(res_ty); free(arr_len); free(ptr_fn_arr_len); free(fn_var_len);
+    return w;
+}
+
+// Ryujinx's Maxwell translator inserts an OpIsNan + OpSelect(b, 0.0, uv) guard before nearly every OpImageSample* /
+// OpImageFetch* instruction (112k+ across SXSG). Stripping guards whose select result feeds ONLY OpImage* coordinates
+// eliminates redundant scalar compares/selects per texture fetch and unlocks Arm Mali's hardware V2T Varying-to-Texture path.
+static uint32_t *spv_strip_uv_nan_guard(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_STRIP_UV_NAN"); on = !(e && !strcmp(e, "0")); }
+    uint32_t nw = *nw_io;
+    if (!on || !w || nw < 20 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return w;
+    uint32_t bound = w[3];
+    // flags: 1=f32 type, 2=f32 vector type, 4=all-zero f32/fvec constant, 8=has OpDecorate/OpName, 16=non-coord use, 32=strip select, 64=strip isnan
+    uint8_t *flags = calloc(bound, 1);
+    uint32_t *src_id = calloc(bound, sizeof(uint32_t));
+    uint32_t *cond_id = calloc(bound, sizeof(uint32_t));
+    uint32_t *def_pos = calloc(bound, sizeof(uint32_t));
+    uint32_t *use_cnt = calloc(bound, sizeof(uint32_t));
+    if (!flags || !src_id || !cond_id || !def_pos || !use_cnt) goto cleanup;
+
+    // Pass 1: collect zero constants, named/decorated IDs, OpIsNan and matching OpSelect(isnan, 0, uv) candidates.
+    int in_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (op == 54) in_fn = 1;
+        else if (!in_fn) {
+            if (op == 22 && wc >= 3 && w[i + 1] < bound) flags[w[i + 1]] |= 1u;
+            else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 2]] & 1u)) flags[w[i + 1]] |= 2u;
+            else if (op == 43 && wc == 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 1u) && w[i + 3] == 0u) flags[w[i + 2]] |= 4u;
+            else if (op == 46 && wc == 3 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 3u)) flags[w[i + 2]] |= 4u;
+            else if (op == 44 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound && (flags[w[i + 1]] & 2u)) {
+                int all_z = 1;
+                for (uint32_t k = 3; k < wc; k++) if (w[i + k] >= bound || !(flags[w[i + k]] & 4u)) { all_z = 0; break; }
+                if (all_z) flags[w[i + 2]] |= 4u;
+            } else if ((op == 5 || op == 6 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633) && wc >= 2 && w[i + 1] < bound) {
+                flags[w[i + 1]] |= 8u;
+                if (op == 332) for (uint32_t k = 3; k < wc; k++) if (w[i + k] < bound) flags[w[i + k]] |= 8u;
+            }
+        } else {
+            if (op == 156 && wc == 4 && w[i + 2] < bound && w[i + 3] < bound) {
+                uint32_t id = w[i + 2];
+                src_id[id] = w[i + 3];
+                def_pos[id] = i;
+            } else if (op == 169 && wc == 6 && w[i + 2] < bound && w[i + 3] < bound && w[i + 4] < bound && w[i + 5] < bound) {
+                uint32_t id = w[i + 2], c = w[i + 3], o1 = w[i + 4], o2 = w[i + 5];
+                if (def_pos[c] && src_id[c] && (flags[o1] & 4u) && o2 == src_id[c]) {
+                    cond_id[id] = c;
+                    src_id[id] = o2;
+                    def_pos[id] = i;
+                }
+            }
+        }
+        i += wc;
+    }
+
+    // Pass 2: count all SSA operand uses inside functions and mark any non-OpImage*-coordinate use of candidates.
+    in_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if (op == 54) in_fn = 1;
+        else if (in_fn && op != 8 && op != 317) {
+            if (op >= 87 && op <= 97 && wc >= 5) {
+                for (uint32_t k = 3; k < wc; k++) {
+                    if (k == 5) continue; // ImageOperands literal bitmask
+                    uint32_t id = w[i + k];
+                    if (id >= bound) continue;
+                    use_cnt[id]++;
+                    if (k != 4) flags[id] |= 16u;
+                }
+            } else {
+                uint32_t lo = 1u, hi = wc;
+                if (op == 12) lo = 5u;
+                else if (op == 79 || op == 82) hi = wc >= 5u ? 5u : wc;
+                else if (op == 81) hi = wc >= 4u ? 4u : wc;
+                else if (op == 246 || op == 247) hi = 0u;
+                for (uint32_t k = lo; k < hi; k++) {
+                    uint32_t id = w[i + k];
+                    if (id >= bound) continue;
+                    if (k == 2u && def_pos[id] == i) continue;
+                    use_cnt[id]++;
+                    flags[id] |= 16u;
+                }
+            }
+        }
+        i += wc;
+    }
+
+    uint32_t n_strip = 0;
+    for (uint32_t id = 1; id < bound; id++) {
+        uint32_t c = cond_id[id];
+        if (!c || !def_pos[id] || (flags[id] & 24u) || use_cnt[id] == 0u) continue;
+        if (!def_pos[c] || (flags[c] & 8u) || use_cnt[c] != 1u) continue;
+        flags[id] |= 32u;
+        flags[c] |= 64u;
+        n_strip++;
+    }
+    if (!n_strip) goto cleanup;
+
+    // Pass 3: replace coordinate operand on OpImage* and compact out dead OpIsNan + OpSelect pairs in-place.
+    uint32_t out = 5u;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) break;
+        if ((op == 156 && wc == 4 && w[i + 2] < bound && (flags[w[i + 2]] & 64u) && def_pos[w[i + 2]] == i) ||
+            (op == 169 && wc == 6 && w[i + 2] < bound && (flags[w[i + 2]] & 32u) && def_pos[w[i + 2]] == i)) {
+            i += wc;
+            continue;
+        }
+        if (out != i) memmove(&w[out], &w[i], wc * sizeof(uint32_t));
+        if (op >= 87 && op <= 97 && wc >= 5) {
+            uint32_t uv = w[out + 4];
+            if (uv < bound && (flags[uv] & 32u)) w[out + 4] = src_id[uv];
+        }
+        out += wc;
+        i += wc;
+    }
+    *nw_io = out;
+    { static int logged; if (logged++ < 16) VKLOG("spv_strip_uv_nan: shader %016llx stripped %u UV NaN guard(s)", (unsigned long long)key, n_strip); }
+
+cleanup:
+    free(flags); free(src_id); free(cond_id); free(def_pos); free(use_cnt);
+    return w;
+}
+
 // Sonic X Shadow Generations: the 6 ~1 MB HBAO+SSS shaders (258-261 depth samples per 960x540 px) start with a depth-cutoff
 // early return that outputs vec4(1, 1, 1, 1). Forcing that first OpBranchConditional + its 4 OpSelect guards to true lets the
 // driver's compiler fold the 54k-line shader into ~584 bytes (saves 133M+ texture fetches/frame).
@@ -718,7 +1056,7 @@ static uint32_t *spv_fp16_relax_ex(uint32_t *w, uint32_t *nw_io, int is_cs) {
     if (on < 0) { const char *e = getenv("DM_VK_FP16"); on = e ? atoi(e) : (!strcmp(vk_driver_kind(), "mali") ? 0 : 1); if (on < 0) on = 0; }
     if (on_cs < 0) { const char *e = getenv("DM_VK_FP16_CS"); on_cs = !(e && !atoi(e)); }
     uint32_t nw = *nw_io;
-    if ((is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;
+    if ((is_cs == 2 ? !on : is_cs ? !on_cs : !on) || !w || nw < 20 || w[0] != 0x07230203u) return w;
     uint32_t bound = w[3];
     if (!bound || bound > (1u << 20)) return w;
     uint32_t fn = 0, insert_pos = 0, glsl_ext = 0, f32_ty = 0, out_mask = 0;
@@ -990,9 +1328,12 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     // Classify once, including shaders whose sets later hit the descriptor cache.
     // Keep the conservative path if the layout loop cannot visit every binding.
     s->direct_handles = s->readback_safe = s->nbind <= 96;
+    s->vs_reads_mem = (stage == 0 && s->nbind > 96) ? 1 : 0;
     for (int i = 0; i < s->nbind && nl < 96; i++) {
         const dmsv_bind *b = &s->b[i];
         int k = b->kind, d = b->desc;
+        if (stage == 0 && bind_reads_mem_vs((uint8_t)k))
+            s->vs_reads_mem = 1;
         if (k == RK_TEX_UBO || k == RK_TBUF_UBO || k == RK_IMG_UBO || k == RK_SBUF_UBO || b->samp == RS_UBO)
             s->direct_handles = 0;
         if (k == RK_SBUF || k == RK_SBUF_UBO || k == RK_IMG || k == RK_IMG_UBO || k == RK_IMG_TBUF ||
@@ -1001,7 +1342,11 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
         int dyn = 0;
         VkDescriptorType dtype = desc_type(b->desc);
         if (i < 64 && ((s->ubo_as_ssbo >> i) & 1ull)) {
-            dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (b->count == 1 && ndyn_sb < dynmax_sb) {
+                dyn = 2; ndyn_sb++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            } else {
+                dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            }
         } else if (b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && ndyn_ub < dynmax_ub) {
             dyn = 1; ndyn_ub++; s->ndyn++; dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         } else if (b->desc == RD_SSBO && b->kind == RK_SBUF && b->count == 1 && ndyn_sb < dynmax_sb) {
@@ -1673,8 +2018,14 @@ static uint32_t *shader_patch_spv(vkshader_t *s, uint32_t *w, uint32_t *nw_io, i
     if (stage == 5) spv_shadow_fast_ssss(w, nw, key);
     if (stage == 1) w = spv_shadow_fast_ao(w, &nw, key);
     if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);
+    w = spv_clamp_fn_array_idx(w, &nw, key);
+    w = spv_strip_uv_nan_guard(w, &nw, key);
     if (stage == 1 && !s->depth_repl) w = spv_fp16_relax(w, &nw);
-    else if (stage == 5) w = spv_fp16_relax_ex(w, &nw, 1);
+    else if (stage == 5) {
+        int mali_sxs_light_cs = vk_is_mali() && (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull &&
+                                (key == 0xb8615fe92535c6faull || key == 0x0ac18878bfffc3eaull);
+        w = spv_fp16_relax_ex(w, &nw, mali_sxs_light_cs ? 2 : 1);
+    }
     if (stage == 0 && clip_builtin && !V.has_clip_distance) spv_disable_clip_distance(w, &nw, key);
     if (init_meta) {
         spv_io_locs(w, nw, &s->in_locs, &s->out_locs);

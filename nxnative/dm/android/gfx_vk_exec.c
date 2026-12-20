@@ -7,6 +7,7 @@
 #include "gfx_vk_slot.h"
 #include "nvn_hmap.h"
 #include "game_profile.h"
+#include <fcntl.h>
 #include <math.h>
 #include <string.h>
 #include <sys/resource.h>

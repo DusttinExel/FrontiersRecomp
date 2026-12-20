@@ -6,6 +6,7 @@ static VkRenderingAttachmentInfo P_ca[8], P_da, P_sa; static VkRenderingInfo P_r
 uint64_t g_tbdr_stats[4];   // [0]=fast_clear, [1]=dep_drop, [2]=dstore_none, [3]=sstore_none
 static const uint8_t *g_exec_next_op;
 static int rt_same(const p_set_rt *r);
+static int prog_vs_reads_mem(const p_bind_program *bp);
 static int pixel_history_busy(void);
 // NVN may bind one subresource in multiple colour slots while masking all but
 // one writer. Separate Vulkan attachments would load/store the same image twice
@@ -127,6 +128,50 @@ static void lrz_touch(vkimg_t *im, int write) {
 // GPU +1 ms), as did writing back only the one a pass switches away from (0 genuine drops in about 140 frames, GPU +0.6-0.8 ms of 13-18)
 static vkimg_t *g_lrz_prev;
 void vk_lrz_forget(vkimg_t *im) { if (g_lrz_prev == im) g_lrz_prev = NULL; }   // an image dropped (gfx_vk_tex.c img_drop)
+static int pass_vs_reads_mem_ahead(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_NARROW_BAR"); on = !(e && !atoi(e)); }
+    if (!on) return 1;
+    if (!vk_bundle_any_vs_reads_mem()) return 0;
+    if ((S.sh[0] && S.sh[0]->vs_reads_mem) || !g_exec_next_op) return 1;
+    const uint8_t *q = g_exec_next_op;
+    for (int step = 0; step < 512; step++) {
+        op_hdr h; memcpy(&h, q, sizeof h);
+        if (h.size < 8) return 1;
+        const uint8_t *a = q + 8;
+        switch (h.op) {
+        case OP_BIND_PROGRAM:
+            if (prog_vs_reads_mem((const p_bind_program *)a)) return 1;
+            break;
+        case OP_SET_RT:
+            if (!g_x_nokeep && rt_same((const p_set_rt *)a)) break;
+            return 0;
+        case OP_BARRIER:
+            if (g_order_keep && !(*(const int32_t *)a & ~order_keep_mask())) break;
+            return 0;
+        case OP_END:
+        case OP_DISPATCH:
+        case OP_COPY_B2B:
+        case OP_COPY_B2T:
+        case OP_COPY_T2B:
+        case OP_COPY_T2T:
+        case OP_CLEAR_TEX:
+        case OP_CLEAR_BUF:
+        case OP_SIGNAL_EVENT:
+        case OP_REPORT_COUNTER:
+        case OP_FENCE_SYNC:
+            return 0;
+        case OP_JUMP:
+        case OP_CALL:
+        case OP_RENDER_COND:
+            return 1;
+        default:
+            break;
+        }
+        q += h.size;
+    }
+    return 1;
+}
 // 0: no pass could be begun (no render pass or framebuffer, and no dynamic rendering to fall back on): the caller records nothing that needs one
 static int pass_commit(void) {
     if (S.pass_open != 2) return S.pass_open == 1;
@@ -136,7 +181,7 @@ static int pass_commit(void) {
         return 0;
     }
     vkimg_t *dim = S.daspect ? P_att[8].im : NULL;
-    if (!g_x_nobar) vk_img_barrier_pass(vk_cmd());
+    if (!g_x_nobar) vk_img_barrier_pass_ex(vk_cmd(), pass_vs_reads_mem_ahead());
     if (P_cut_touch) { lrz_touch(dim, (g_lrz_touch & LRZ_CUT) != 0); P_cut_touch = 0; }
     if ((g_lrz_touch & LRZ_SWITCH) && dim && g_lrz_prev && g_lrz_prev != dim) lrz_touch(g_lrz_prev, 1);
     if (dim) g_lrz_prev = dim;
@@ -509,6 +554,49 @@ static void lin_back(void) {
         { static int n; if (n++ < 4) VKLOG("linear render target %ux%u (nvn format %#x, stride %zu) copied back to its storage %p", im->w, im->h, t->d.format, stride, (void *)t->mem); }
     }
 }
+#include "bcdec_comp.spv.h"
+static struct { VkPipeline p; VkPipelineLayout pl; VkDescriptorSetLayout dl; int bad; } g_bcd;
+static int bcd_init(void) {
+    if (g_bcd.p || g_bcd.bad) return !g_bcd.bad;
+    void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n);
+    VkDescriptorSetLayoutBinding lb[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, lb};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof bcdec_comp_spv, bcdec_comp_spv}; VkShaderModule sm = VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_bcd.dl, 1, &pr};
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", NULL}};
+    int ok = !vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_bcd.dl) && !vkCreateShaderModule(V.dev, &mi, NULL, &sm) && !vkCreatePipelineLayout(V.dev, &pli, NULL, &g_bcd.pl) &&
+             (ci.stage.module = sm, ci.layout = g_bcd.pl, !vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &g_bcd.p));
+    if (sm) vkDestroyShaderModule(V.dev, sm, NULL);
+    if (!ok) { g_bcd.p = VK_NULL_HANDLE; g_bcd.bad = 1; VKLOG("[RED] the BC decode's compute pipeline could not be made: blocks drawn into a BC image the device lacks are lost"); return 0; }
+    vk_dsl_register(g_bcd.dl, lb, 2);
+    return 1;
+}
+// The stand-in's blocks (rd, bytes) decoded into the texels of an image of a BC format the device lacks (rp, whose buffer rows bc_draw_back set to the blocks' texel
+// rows; shaders/bcdec.comp): stand-in → buffer → decode → buffer → image. 1 when recorded
+static int bc_decode_back(VkCommandBuffer cb, vkimg_t *d, vkimg_t *p, const vkfmt_t *pf, VkBufferImageCopy rd, VkBufferImageCopy rp, VkDeviceSize bytes) {
+    VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment > 16 ? V.props.limits.minStorageBufferOffsetAlignment : 16;
+    uint32_t n = (uint32_t)(bytes / pf->bpb); VkDeviceSize tbytes = (VkDeviceSize)n * 16 * pf->dbpp;
+    if (tbytes > V.props.limits.maxStorageBufferRange) { VKRED_ONCE(179, "BC decode of %u blocks: %llu bytes of texels exceed the storage buffer range: not decoded", n, (unsigned long long)tbytes); return 0; }
+    VkBuffer sb, tb; VkDeviceSize so, to;
+    if (!bcd_init() || !vk_scratch(bytes, al, &sb, &so) || !vk_scratch(tbytes, al, &tb, &to)) return 0;
+    rd.bufferOffset = so;
+    vkCmdCopyImageToBuffer(cb, d->img, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &rd); vk_img_barrier_all(cb);
+    VkDescriptorSet set = vk_alloc_set(g_bcd.dl);
+    VkDescriptorBufferInfo bi[2] = {{sb, so, bytes}, {tb, to, tbytes}};
+    VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[0], NULL},
+                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[1], NULL}};
+    vkUpdateDescriptorSets(V.dev, 2, wr, 0, NULL);
+    uint32_t pc[4] = {pf->dec, rd.imageExtent.width, rd.imageExtent.height, n}, groups = (n + 63) / 64, gx = groups < 65535 ? groups : 65535, gy = (groups + gx - 1) / gx;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bcd.p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bcd.pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_bcd.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdDispatch(cb, gx, gy, 1); vk_img_barrier_all(cb);
+    rp.bufferOffset = to;
+    vkCmdCopyBufferToImage(cb, tb, p->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rp); vk_img_barrier_all(cb);
+    static int said; if (!said++) VKLOG("blocks drawn into a %ux%ux%u image of a BC format the device lacks (nvn format %#x) decoded on the GPU into it", p->w, p->h, p->d, p->nvn_format);
+    return 1;
+}
 // A block-compressed image's stand-in (gfx_vk_tex.c vk_tex_view_as) and the image: the region of one level and its layers (a 3D image's depth slices), in blocks
 // for the stand-in and in texels for the image, for the copies through a buffer in either direction. The buffer holds the blocks row by row as both read them
 static int bc_region(const vkimg_t *d, uint32_t lv, uint32_t ly, uint32_t n, VkBufferImageCopy *rd, VkBufferImageCopy *rp, VkDeviceSize *bytes) {
@@ -520,25 +608,37 @@ static int bc_region(const vkimg_t *d, uint32_t lv, uint32_t ly, uint32_t n, VkB
     *bytes = (VkDeviceSize)bw * bh * uf->bpb * n; return 1;
 }
 // Before a pass that draws into a stand-in: the level and layers it draws, copied from the image (image → buffer → stand-in), so that what the pass does not cover
-// keeps the image's blocks when bc_draw_back copies them back. A new image (never used: its blocks undefined) leaves the stand-in as it is
+// keeps the image's blocks when bc_draw_back copies them back. A new image (never used: its blocks undefined) leaves the stand-in as it is. An image of a BC format
+// the device lacks holds texels, not blocks: its stand-in is seeded once, at its first pass (or the next one, if scratch memory ran out), with every level and layer from guest memory (gfx_vk_tex.c vk_bc_seed),
+// and from then on holds the image's latest blocks itself. So a GPU write into such an image that does not go through the stand-in (a copy into it, before or
+// after its first pass) and a CPU upload after that first pass are undone where a pass leaves blocks uncovered
 static void bc_fill(vkimg_t *d, uint32_t lv, uint32_t ly, uint32_t n) {
-    vkimg_t *p = d->bc_of; VkBufferImageCopy rd, rp; VkDeviceSize bytes; VkBuffer sb; VkDeviceSize so;
-    if (!p || p->layout == VK_IMAGE_LAYOUT_UNDEFINED || !bc_region(d, lv, ly, n, &rd, &rp, &bytes) || !vk_scratch(bytes, 16, &sb, &so)) return;
+    vkimg_t *p = d->bc_of; VkBufferImageCopy rd, rp; VkDeviceSize bytes; VkBuffer sb; VkDeviceSize so; const vkfmt_t *pf = p ? vk_fmt(p->nvn_format) : NULL;
+    if (!p || !pf) return;
+    if (pf->dec) { if (!d->bc_seeded) { VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb); int r = vk_bc_seed(cb, d); if (r) vk_img_barrier_all(cb);
+                                        if (r >= 0) { d->bc_seeded = 1; free(d->bc_tex); d->bc_tex = NULL; } }
+                   return; }
+    if (p->layout == VK_IMAGE_LAYOUT_UNDEFINED || !bc_region(d, lv, ly, n, &rd, &rp, &bytes) || !vk_scratch(bytes, 16, &sb, &so)) return;
     rd.bufferOffset = rp.bufferOffset = so;
     VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
     vkCmdCopyImageToBuffer(cb, p->img, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &rp); vk_img_barrier_all(cb);
     vkCmdCopyBufferToImage(cb, sb, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rd); vk_img_barrier_all(cb);
 }
 // After a pass that drew into a stand-in: the level and layers it drew, copied into the image as blocks through scratch memory (stand-in → buffer → image, the
-// second copy as an upload's)
+// second copy as an upload's), or decoded into it where the device lacks the format (bc_decode_back: the texels in rows of the blocks' width, 4 texels a block,
+// so the image copy skips those past the level's edge)
 static void bc_draw_back(void) {
     for (int i = 0; i < 8; i++) { vkimg_t *d = P_att[i].im; if (!d || !d->bc_of) continue;
-        vkimg_t *p = d->bc_of; VkBufferImageCopy rd, rp; VkDeviceSize bytes; VkBuffer sb; VkDeviceSize so;
-        if (!bc_region(d, P_att[i].bc_lv, P_att[i].bc_ly, P_att[i].bc_nly, &rd, &rp, &bytes) || !vk_scratch(bytes, 16, &sb, &so)) continue;
-        rd.bufferOffset = rp.bufferOffset = so;
+        vkimg_t *p = d->bc_of; VkBufferImageCopy rd, rp; VkDeviceSize bytes; VkBuffer sb; VkDeviceSize so; const vkfmt_t *pf = vk_fmt(p->nvn_format);
+        if (!pf || !bc_region(d, P_att[i].bc_lv, P_att[i].bc_ly, P_att[i].bc_nly, &rd, &rp, &bytes)) continue;
         VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, p); vk_img_barrier_all(cb);
-        vkCmdCopyImageToBuffer(cb, d->img, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &rd); vk_img_barrier_all(cb);
-        vkCmdCopyBufferToImage(cb, sb, p->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rp); vk_img_barrier_all(cb);
+        if (vk_bc_gpu_decodes(pf)) {
+            rp.bufferRowLength = rd.imageExtent.width * 4; rp.bufferImageHeight = rd.imageExtent.height * 4;
+            if (!bc_decode_back(cb, d, p, pf, rd, rp, bytes)) continue;
+        } else { if (!pf->compressed || pf->dec || !vk_scratch(bytes, 16, &sb, &so)) continue;   // (raw blocks only into an image of the game's own BC format)
+            rd.bufferOffset = rp.bufferOffset = so;
+            vkCmdCopyImageToBuffer(cb, d->img, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &rd); vk_img_barrier_all(cb);
+            vkCmdCopyBufferToImage(cb, sb, p->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rp); vk_img_barrier_all(cb); }
         p->gpu_w = 1; }
 }
 static int fast_clear_on(void) {
@@ -546,9 +646,9 @@ static int fast_clear_on(void) {
     if (on < 0) {
         const char *e = getenv("DM_VK_FAST_CLEAR");
         if (e && !strcmp(e, "auto")) {
-            // Keep clears in render-pass loadOps on the mobile tile renderers we target:
-            // an explicit vkCmdClear* may write the whole image out of tile memory.
-            on = !vk_is_mali() && !vk_is_adreno6xx() && !vk_is_adreno7xx();
+            // Keep clears in render-pass loadOps on older Adreno tile renderers;
+            // Mali and Turnip handle empty clear-only passes via direct clears without an empty render pass.
+            on = !strcmp(vk_driver_kind(), "turnip") || (!vk_is_adreno6xx() && !vk_is_adreno7xx());
         } else on = e && atoi(e) != 0;
         VKLOG("clear-only pass path: %s (driver %s, DM_VK_FAST_CLEAR=%s)",
               on ? "direct image clears" : "render-pass loadOp CLEAR", vk_driver_kind(), e ? e : "unset/off");

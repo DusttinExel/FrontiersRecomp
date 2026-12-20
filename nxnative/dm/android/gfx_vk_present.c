@@ -169,15 +169,25 @@ static int rot_setup(void) {
 }
 static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkDescriptorPool pool;
-    VkDescriptorSet set[8]; VkSampler samp; VkPipeline pipe[3]; VkFormat pfmt;
+    VkDescriptorSet set[9]; VkSampler samp; VkPipeline pipe[4]; VkFormat pfmt;
     VkRenderPass rp[2]; VkFormat rp_fmt;
     VkFramebuffer fb[8]; VkImageView fbview[8]; VkExtent2D fbext[8];
+    VkImage mid_img; VkDeviceMemory mid_mem; VkImageView mid_view; VkFramebuffer mid_fb;
+    VkExtent2D mid_ext; VkFormat mid_fmt;
 } g_cas;
+static void cas_mid_drop(void) {
+    if (g_cas.mid_fb) { vkDestroyFramebuffer(V.dev, g_cas.mid_fb, NULL); g_cas.mid_fb = VK_NULL_HANDLE; }
+    if (g_cas.mid_view) { vkDestroyImageView(V.dev, g_cas.mid_view, NULL); g_cas.mid_view = VK_NULL_HANDLE; }
+    if (g_cas.mid_img) { vkDestroyImage(V.dev, g_cas.mid_img, NULL); g_cas.mid_img = VK_NULL_HANDLE; }
+    if (g_cas.mid_mem) { vkFreeMemory(V.dev, g_cas.mid_mem, NULL); g_cas.mid_mem = VK_NULL_HANDLE; }
+    g_cas.mid_ext = (VkExtent2D){0, 0}; g_cas.mid_fmt = VK_FORMAT_UNDEFINED;
+}
 static void cas_fb_drop(void) {
     for (int i = 0; i < 8; i++) {
         if (g_cas.fb[i]) vkDestroyFramebuffer(V.dev, g_cas.fb[i], NULL);
         g_cas.fb[i] = VK_NULL_HANDLE; g_cas.fbview[i] = VK_NULL_HANDLE; g_cas.fbext[i] = (VkExtent2D){0, 0};
     }
+    cas_mid_drop();
 }
 static VkRenderPass cas_rp(int clear) {
     int idx = clear ? 1 : 0;
@@ -218,6 +228,12 @@ static int cas_enabled(void) {
 static float cas_sharp(void) {
     const char *e = getenv("DM_VK_CAS_SHARP");
     if (!e || !*e) return 0.35f;
+    float s = strtof(e, NULL);
+    return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
+}
+static float cas_sharp_effective(float mode_sharp) {
+    const char *e = getenv("DM_VK_SHARP_OVERRIDE");
+    if (!e || !*e || !strcmp(e, "auto")) return mode_sharp;
     float s = strtof(e, NULL);
     return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
 }
@@ -278,22 +294,22 @@ static int cas_setup(void) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
         VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20 * sizeof(float)};
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
-        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 8, 1, &ps};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 9, 1, &ps};
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, NULL, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
         VkResult r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_cas.dsl);
         VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_cas.dsl, 1, &pr};
         if (!r) r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_cas.layout);
         if (!r) r = vkCreateDescriptorPool(V.dev, &pi, NULL, &g_cas.pool);
-        VkDescriptorSetLayout layouts[8]; for (int i = 0; i < 8; i++) layouts[i] = g_cas.dsl;
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_cas.pool, 8, layouts};
+        VkDescriptorSetLayout layouts[9]; for (int i = 0; i < 9; i++) layouts[i] = g_cas.dsl;
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_cas.pool, 9, layouts};
         if (!r) r = vkAllocateDescriptorSets(V.dev, &ai, g_cas.set);
         if (!r) r = vkCreateSampler(V.dev, &si, NULL, &g_cas.samp);
         if (r) { VKRED_ONCE(113, "present CAS: descriptor/sampler init failed (%d); falling back to blit", r); return 0; }
     }
     if (g_cas.pfmt != g_sfmt) {
-        for (int m = 0; m < 3; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
+        for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
         VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
         VkShaderModuleCreateInfo vc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof cas_vert_spv, cas_vert_spv};
         VkShaderModuleCreateInfo fc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof cas_frag_spv, cas_frag_spv};
@@ -323,7 +339,7 @@ static int cas_setup(void) {
             return 0;
         }
         VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, crp ? NULL : &rci, 0, 2, ss, &vi, &ia, NULL, &vs, &rs, &ms, NULL, &cbs, &dy, g_cas.layout, crp};
-        for (int m = 0; m < 3 && !r; m++) {
+        for (int m = 0; m < 4 && !r; m++) {
             spec_val = m;
             vk_pipeline_cache_pipeline_begin();
             r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_cas.pipe[m]);
@@ -333,11 +349,40 @@ static int cas_setup(void) {
         if (vm) vkDestroyShaderModule(V.dev, vm, NULL);
         if (fm) vkDestroyShaderModule(V.dev, fm, NULL);
         if (r) {
-            for (int m = 0; m < 3; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
+            for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }
             VKRED_ONCE(114, "present CAS: pipeline for format %d failed (%d); falling back to blit", g_sfmt, r); return 0;
         }
         g_cas.pfmt = g_sfmt;
     }
+    return 1;
+}
+static int cas_mid_ensure(uint32_t w, uint32_t h) {
+    if (!w || !h) return 0;
+    if (g_cas.mid_img && g_cas.mid_ext.width == w && g_cas.mid_ext.height == h && g_cas.mid_fmt == g_sfmt && (V.has_dynrender || g_cas.mid_fb)) return 1;
+    vkDeviceWaitIdle(V.dev);
+    cas_mid_drop();
+    VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, g_sfmt, {w, h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkResult r = vkCreateImage(V.dev, &ic, NULL, &g_cas.mid_img);
+    VkMemoryRequirements rq = {0}; if (!r) vkGetImageMemoryRequirements(V.dev, g_cas.mid_img, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (!r) r = vkAllocateMemory(V.dev, &ai, NULL, &g_cas.mid_mem);
+    if (!r) r = vkBindImageMemory(V.dev, g_cas.mid_img, g_cas.mid_mem, 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, g_cas.mid_img, VK_IMAGE_VIEW_TYPE_2D, g_sfmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!r) r = vkCreateImageView(V.dev, &vi, NULL, &g_cas.mid_view);
+    if (!r && !V.has_dynrender) {
+        VkRenderPass rp = cas_rp(0);
+        if (!rp) r = VK_ERROR_INITIALIZATION_FAILED;
+        else {
+            VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rp, 1, &g_cas.mid_view, w, h, 1};
+            r = vkCreateFramebuffer(V.dev, &fi, NULL, &g_cas.mid_fb);
+        }
+    }
+    if (r) { cas_mid_drop(); return 0; }
+    g_cas.mid_ext = (VkExtent2D){w, h}; g_cas.mid_fmt = g_sfmt;
+    VkDescriptorImageInfo ii = {g_cas.samp, g_cas.mid_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_cas.set[8], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
+    vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
     return 1;
 }
 static int swap_make(void) {
@@ -518,111 +563,264 @@ static void cv_text(const ov_canvas *cv, float x, float cy, const char *s, int s
     cv_ink k = {cv, c}; pf_draw(dm_overlay_font(), s, (int)(x + 0.5f), (int)(cy + PF_CAP * scale / 2.0f + 0.5f), scale, cv_text_plot, &k);
 }
 static const uint8_t C_WHITE[4] = {255, 255, 255, 255}, C_ACCENT[4] = {255, 60, 142, 255}, C_HOT[4] = {255, 64, 48, 255};
-static void ov_menu_icon(const ov_canvas *cv, const ov_ctl *c, const float b[4]) {   // the menu button: a dark pill with a ring and three bars
-    static const uint8_t fill[4] = {20, 20, 26, 170}, ring[4] = {255, 255, 255, 210};
-    float r = b[3], t = fmaxf(2, r * 0.07f);
+__attribute__((weak)) int dm_program_index(void);
+static int ov_is_sonic(void) { return dm_program_index && dm_program_index() == 1; }
+typedef struct {
+    uint8_t bg[4], bg_bot[4], border[4], bevel[4], panel2[4], accent[4], accent2[4], gold[4],
+            tab_on[4], tab_off[4], btn_face[4], btn_sel[4], btn_fade[4],
+            sw_off[4], sw_on[4], dim[4], text[4];
+} ov_ui_pal;
+static const ov_ui_pal *ov_ui_theme(void) {
+    static const ov_ui_pal sonic = {
+        .bg       = {16, 42, 108, 242},
+        .bg_bot   = {7, 16, 48, 246},
+        .border   = {0, 210, 255, 255},
+        .bevel    = {190, 238, 255, 130},
+        .panel2   = {18, 44, 102, 236},
+        .accent   = {0, 174, 255, 255},
+        .accent2  = {28, 108, 238, 255},
+        .gold     = {255, 214, 38, 255},
+        .tab_on   = {12, 120, 235, 250},
+        .tab_off  = {12, 26, 64, 224},
+        .btn_face = {20, 48, 102, 236},
+        .btn_sel  = {16, 134, 232, 215},
+        .btn_fade = {14, 42, 110, 48},
+        .sw_off   = {30, 48, 86, 255},
+        .sw_on    = {0, 200, 255, 255},
+        .dim      = {162, 198, 238, 255},
+        .text     = {248, 252, 255, 255},
+    };
+    static const ov_ui_pal shadow = {
+        .bg       = {26, 18, 26, 244},
+        .bg_bot   = {10, 8, 13, 248},
+        .border   = {232, 26, 58, 255},
+        .bevel    = {148, 134, 146, 115},
+        .panel2   = {28, 18, 28, 240},
+        .accent   = {228, 24, 56, 255},
+        .accent2  = {156, 14, 38, 255},
+        .gold     = {255, 194, 42, 255},
+        .tab_on   = {168, 18, 44, 248},
+        .tab_off  = {24, 18, 24, 226},
+        .btn_face = {38, 24, 34, 236},
+        .btn_sel  = {178, 20, 48, 210},
+        .btn_fade = {58, 12, 22, 42},
+        .sw_off   = {50, 40, 50, 255},
+        .sw_on    = {232, 28, 60, 255},
+        .dim      = {198, 170, 178, 255},
+        .text     = {252, 246, 248, 255},
+    };
+    return ov_is_sonic() ? &sonic : &shadow;
+}
+static float cv_chamfer_sdf(float x, float y, float cx, float cy, float hw, float hh, float cut) {
+    float ax = fabsf(x - cx), ay = fabsf(y - cy);
+    return fmaxf(fmaxf(ax - hw, ay - hh), (ax + ay - (hw + hh - cut)) * 0.70710678f);
+}
+static uint8_t cv_clampu8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+static void cv_chamfer(const ov_canvas *cv, float x0, float y0, float x1, float y1, float cut, const uint8_t c_top[4], const uint8_t c_bot[4], int pat) {
+    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hw = (x1 - x0) * 0.5f, hh = (y1 - y0) * 0.5f;
+    float h = y1 - y0; if (h < 1) h = 1;
+    for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++) {
+        float t = (y + 0.5f - y0) / h; if (t < 0) t = 0; else if (t > 1) t = 1;
+        for (int x = (int)x0 - 1; x <= (int)x1 + 1; x++) {
+            float d = cv_chamfer_sdf(x + 0.5f, y + 0.5f, cx, cy, hw, hh, cut);
+            if (d >= 0.5f) continue;
+            uint8_t col[4];
+            for (int k = 0; k < 4; k++) col[k] = (uint8_t)(c_top[k] + (c_bot[k] - c_top[k]) * t + 0.5f);
+            if (pat == 1) {
+                int s = (x + y) % 22; if (s < 0) s += 22;
+                int dlt = (s < 5 ? 11 : 0) + (t < 0.24f ? (int)((0.24f - t) * 70.0f) : 0);
+                col[0] = cv_clampu8(col[0] + dlt / 2); col[1] = cv_clampu8(col[1] + dlt); col[2] = cv_clampu8(col[2] + dlt);
+            } else if (pat == 2) {
+                int a = (x + y) & 7, b = (x - y) & 7;
+                int w = ((a < 2) ^ (b < 2)) ? 6 : -3;
+                int glow = t > 0.75f ? (int)((t - 0.75f) * 68.0f) : 0;
+                col[0] = cv_clampu8(col[0] + w + glow); col[1] = cv_clampu8(col[1] + w); col[2] = cv_clampu8(col[2] + w + glow / 4);
+            }
+            cv_blend(cv, x, y, col, 0.5f - d);
+        }
+    }
+}
+static void cv_chamfer_border(const ov_canvas *cv, float x0, float y0, float x1, float y1, float cut, float thick, const uint8_t c[4]) {
+    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hw = (x1 - x0) * 0.5f, hh = (y1 - y0) * 0.5f;
+    for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++) for (int x = (int)x0 - 1; x <= (int)x1 + 1; x++) {
+        float d = cv_chamfer_sdf(x + 0.5f, y + 0.5f, cx, cy, hw, hh, cut);
+        cv_blend(cv, x, y, c, fminf(0.5f - d, 0.5f + d + thick));
+    }
+}
+static void cv_skew(const ov_canvas *cv, float x0, float y0, float x1, float y1, float skew, const uint8_t c_top[4], const uint8_t c_bot[4]) {
+    float h = y1 - y0; if (h < 1) h = 1;
+    int xmin = (int)(fminf(x0, x0 + skew) - fabsf(skew) * 0.5f) - 1;
+    int xmax = (int)(fmaxf(x1, x1 + skew) + fabsf(skew) * 0.5f) + 1;
+    for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++) {
+        float t = (y + 0.5f - y0) / h; if (t < 0) t = 0; else if (t > 1) t = 1;
+        float sh = skew * (0.5f - t), xl = x0 + sh, xr = x1 + sh;
+        float vc = fminf(y + 0.5f - y0, y1 - (y + 0.5f)) + 0.5f; if (vc <= 0) continue;
+        uint8_t col[4]; for (int k = 0; k < 4; k++) col[k] = (uint8_t)(c_top[k] + (c_bot[k] - c_top[k]) * t + 0.5f);
+        for (int x = xmin; x <= xmax; x++) {
+            float hc = fminf(x + 0.5f - xl, xr - (x + 0.5f)) + 0.5f;
+            cv_blend(cv, x, y, col, fminf(hc, vc));
+        }
+    }
+}
+static void cv_grad_h(const ov_canvas *cv, float x0, float y0, float x1, float y1, float cut, const uint8_t cl[4], const uint8_t cr[4]) {
+    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hw = (x1 - x0) * 0.5f, hh = (y1 - y0) * 0.5f;
+    float w = x1 - x0; if (w < 1) w = 1;
+    for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++) for (int x = (int)x0 - 1; x <= (int)x1 + 1; x++) {
+        float d = cv_chamfer_sdf(x + 0.5f, y + 0.5f, cx, cy, hw, hh, cut);
+        if (d >= 0.5f) continue;
+        float u = (x + 0.5f - x0) / w; if (u < 0) u = 0; else if (u > 1) u = 1;
+        uint8_t col[4]; for (int k = 0; k < 4; k++) col[k] = (uint8_t)(cl[k] + (cr[k] - cl[k]) * u + 0.5f);
+        cv_blend(cv, x, y, col, 0.5f - d);
+    }
+}
+static void ov_panel_backdrop(const ov_canvas *cv, float x0, float y0, float x1, float y1, float cut) {
+    const ov_ui_pal *ui = ov_ui_theme();
+    int sonic = ov_is_sonic();
+    cv_chamfer(cv, x0, y0, x1, y1, cut, ui->bg, ui->bg_bot, sonic ? 1 : 2);
+    cv_chamfer_border(cv, x0, y0, x1, y1, cut, 2.2f, ui->border);
+    cv_chamfer_border(cv, x0 + 2.2f, y0 + 2.2f, x1 - 2.2f, y1 - 2.2f, fmaxf(2, cut - 2), 1.0f, ui->bevel);
+    float sw = fmaxf(5.0f, (y1 - y0) * 0.015f), sk = sw * 1.4f, sh = fmaxf(6.0f, (y1 - y0) * 0.025f);
+    cv_skew(cv, x0 + cut, y0 + 2.5f, x1 - cut - sw * 7.0f, y0 + 2.5f + fmaxf(2.5f, sh * 0.45f), sk, ui->gold, ui->accent);
+    for (int i = 0; i < 3; i++) {
+        float sx = x1 - cut - sw * 1.5f - i * (sw * 1.65f);
+        cv_skew(cv, sx - sw, y0 + 2.0f, sx, y0 + 2.0f + sh, sk, i == 0 ? ui->gold : ui->accent, ui->border);
+    }
+}
+static void ov_menu_icon(const ov_canvas *cv, const ov_ctl *c, const float b[4]) {   // the menu button: a themed pill with a ring and three bars
+    const ov_ui_pal *ui = ov_ui_theme();
+    float r = b[3], t = fmaxf(2, r * 0.08f);
     for (int y = (int)(b[1] - b[3]) - 1; y <= (int)(b[1] + b[3]) + 1; y++) for (int x = (int)(b[0] - b[2]) - 1; x <= (int)(b[0] + b[2]) + 1; x++) {
         float d = ov_sdf(c, b, x + 0.5f - b[0], y + 0.5f - b[1]);
-        cv_blend(cv, x, y, fill, 0.5f - d); cv_blend(cv, x, y, ring, fminf(0.5f - d, 0.5f + d + t));
+        cv_blend(cv, x, y, ui->bg, 0.5f - d); cv_blend(cv, x, y, ui->border, fminf(0.5f - d, 0.5f + d + t));
     }
     float bw = r * 0.50f, bt = fmaxf(2, r * 0.11f), gap = r * 0.30f, cx = b[0], cy = b[1];
-    for (int k = -1; k <= 1; k++) cv_rrect(cv, cx - bw, cy + k * gap - bt / 2, cx + bw, cy + k * gap + bt / 2, bt / 2, C_WHITE);
+    for (int k = -1; k <= 1; k++) cv_rrect(cv, cx - bw, cy + k * gap - bt / 2, cx + bw, cy + k * gap + bt / 2, bt / 2, k == 0 ? ui->gold : ui->text);
 }
 // the text entry (front_android.c front_text_input), in the pause menu's panel: the game's title for it, the field with the text and a caret, the keyboard
 // (overlay_layout.h ov_kb_*: the same rectangles the touches are tested against) with the highlighted key, and the controller's keys
 static void ov_text_panel(const ov_canvas *cv) {
     char title[128], text[256]; int sel, shift; if (!dm_text_entry(title, sizeof title, text, sizeof text, &sel, &shift)) return;
-    float W = (float)cv->w, H = (float)cv->h, p[4] = {0, 0, W, H}, pad = W * 0.03f;
-    static const uint8_t bg[4] = {14, 14, 20, 236}, field[4] = {255, 255, 255, 30}, key[4] = {255, 255, 255, 26}, dim[4] = {200, 200, 210, 255};
-    cv_rrect(cv, 0, 0, W, H, H * 0.03f, bg);
+    const ov_ui_pal *ui = ov_ui_theme();
+    float W = (float)cv->w, H = (float)cv->h, p[4] = {0, 0, W, H}, pad = W * 0.03f, cut = H * 0.04f;
+    ov_panel_backdrop(cv, 0, 0, W, H, cut);
     int ts = (int)fmaxf(1, roundf(H * 0.045f / PF_CAP)), xs = (int)fmaxf(1, roundf(H * 0.06f / PF_CAP)), ks = (int)fmaxf(1, roundf(H * 0.05f / PF_CAP)), hs = (int)fmaxf(1, roundf(H * 0.036f / PF_CAP));
     float room = W - 4 * pad;
     while (title[0] && cv_text_w(title, ts) > room) pf_chop(title, strlen(title));   // a long title is cut
-    cv_text(cv, (W - cv_text_w(title, ts)) / 2, H * 0.07f, title, ts, C_WHITE);
-    cv_rrect(cv, pad, H * 0.14f, W - pad, H * 0.27f, H * 0.02f, field);
+    cv_text(cv, (W - cv_text_w(title, ts)) / 2, H * 0.07f, title, ts, ui->gold);
+    cv_rrect(cv, pad, H * 0.14f, W - pad, H * 0.27f, H * 0.02f, ui->panel2);
     char shown[260]; snprintf(shown, sizeof shown, "%s_", text);   // the caret
     const char *s = shown; while (*s && cv_text_w(s, xs) > room) pf_next(&s);   // the end of a long text
-    cv_text(cv, 2 * pad, H * 0.205f, s, xs, C_WHITE);
+    cv_text(cv, 2 * pad, H * 0.205f, s, xs, ui->text);
     static const char *wide[4] = {"Shift", "Space", "Del", "OK"};
     for (int i = 0; i < OVK_N; i++) {
         float r[4]; ov_kb_key(i, p, r);
         int on = i == sel || (i == OVK_SHIFT && shift);
-        cv_rrect(cv, r[0], r[1], r[0] + r[2], r[1] + r[3], r[3] * 0.18f, i == sel ? C_ACCENT : on ? field : key);
+        float kcut = r[3] * 0.22f;
+        cv_chamfer(cv, r[0], r[1], r[0] + r[2], r[1] + r[3], kcut, i == sel ? ui->accent : on ? ui->btn_sel : ui->btn_face, i == sel ? ui->accent2 : ui->tab_off, 0);
+        if (i == sel || i == OVK_OK) cv_chamfer_border(cv, r[0], r[1], r[0] + r[2], r[1] + r[3], kcut, 1.3f, i == sel ? ui->gold : ui->border);
         char one[2] = {(char)ov_kb_char(i, shift), 0}; const char *l = i < 40 ? one : wide[i - 40];
         int ls = ks; while (ls > 1 && cv_text_w(l, ls) > r[2] * 0.85f) ls--;   // a wide key's word fits inside it
-        cv_text(cv, r[0] + (r[2] - cv_text_w(l, ls)) / 2, r[1] + r[3] / 2, l, ls, i == OVK_OK && i != sel ? C_ACCENT : C_WHITE);
+        cv_text(cv, r[0] + (r[2] - cv_text_w(l, ls)) / 2, r[1] + r[3] / 2, l, ls, i == OVK_OK && i != sel ? ui->gold : ui->text);
     }
     const char *k = "A key  B delete  Y shift  + OK  - cancel";   // one line, centred, smaller until it fits
     while (hs > 1 && cv_text_w(k, hs) > W - 2 * pad) hs--;
-    cv_text(cv, (W - cv_text_w(k, hs)) / 2, H * 0.95f, k, hs, dim);
+    cv_text(cv, (W - cv_text_w(k, hs)) / 2, H * 0.95f, k, hs, ui->dim);
 }
 static const uint8_t C_BG[4] = {14, 14, 20, 236}, C_LINE[4] = {255, 255, 255, 40}, C_HI[4] = {255, 255, 255, 34}, C_DIM[4] = {200, 200, 210, 255}, C_OFF[4] = {80, 80, 92, 255},
                      C_KNOB_OFF[4] = {215, 215, 222, 255};
-static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, int fill, int held, int max_s) {   // a rounded button with its word, capped to max_s when positive
-    static const uint8_t face[4] = {255, 255, 255, 30}, rim[4] = {255, 255, 255, 90};
-    float rad = b[3] * 0.28f; cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], rad, held ? C_WHITE : rim);
-    cv_rrect(cv, b[0] + 2, b[1] + 2, b[0] + b[2] - 2, b[1] + b[3] - 2, rad - 2, held ? C_ACCENT : fill ? C_ACCENT : face);
+static void cv_button_s(const ov_canvas *cv, const float b[4], const char *l, int fill, int held, int max_s) {   // a game-styled chamfered plate button
+    const ov_ui_pal *ui = ov_ui_theme();
+    float cut = b[3] * (ov_is_sonic() ? 0.26f : 0.34f);
+    cv_chamfer(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], cut, held ? ui->btn_sel : fill ? ui->accent : ui->btn_face, held ? ui->accent2 : fill ? ui->accent2 : ui->tab_off, 0);
+    cv_chamfer_border(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], cut, held || fill ? 1.8f : 1.3f, held || fill ? ui->gold : ui->border);
     int s = max_s > 0 ? max_s : (int)fmaxf(1, roundf(b[3] * 0.45f / PF_CAP));
     while (s > 1 && (PF_CAP * s > b[3] * 0.88f || cv_text_w(l, s) > b[2] * 0.88f)) s--;
-    cv_text(cv, b[0] + (b[2] - cv_text_w(l, s)) / 2, b[1] + b[3] / 2, l, s, C_WHITE);
+    cv_text(cv, b[0] + (b[2] - cv_text_w(l, s)) / 2, b[1] + b[3] / 2, l, s, ui->text);
 }
 static void cv_button(const ov_canvas *cv, const float b[4], const char *l, int fill, int held) { cv_button_s(cv, b, l, fill, held, 0); }
 // The pause menu (overlay_layout.h: the rows, the tabs, the slider's track), in the raster's panel rectangle. Its letters are as large as a row allows (0.30 of
 // its height, about 2.7 mm on a 6.7" phone and 3.6 mm on the 8.8" tablet) and smaller only when the widest row would not fit beside its control
-static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "FSR", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
-static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select"};   // the rows that are a button: its word
+static const char *const OVM_LABELS[OVM_N] = {[OVM_OVERLAY] = "Show gamepad", [OVM_OPACITY] = "Opacity", [OVM_EDIT] = "Edit layout", [OVM_RUMBLE] = "Rumble", [OVM_PAD] = "Face buttons", [OVM_SCHEME] = "Control style", [OVM_FPS] = "Show FPS", [OVM_MODE] = "Resolution (restart)", [OVM_EXPORT] = "Export save", [OVM_IMPORT] = "Import save", [OVM_AUDIO] = "Audio output", [OVM_UPDATE] = "Install Update (.nsp)", [OVM_DLC] = "Install DLC (.nsp)", [OVM_LSFG] = "Frame Gen (LSFG)", [OVM_LSFG_DLL] = "Import Lossless.dll", [OVM_MODS] = "RomFS Mods (restart)", [OVM_SCALE] = "3D scale (restart)", [OVM_DRIVER] = "Vulkan driver (restart)", [OVM_TARGET] = "FPS target", [OVM_FSR] = "Upscaler", [OVM_QUALITY] = "Graphics", [OVM_DIAGNOSTICS] = "Diagnostics (restart)", [OVM_V_SHADOWS] = "Shadows", [OVM_V_CASC] = "Shadow cascades", [OVM_V_BLOOM] = "Post-FX", [OVM_V_SSAO] = "SSAO / Blur", [OVM_V_REFL] = "Reflections", [OVM_V_LIGHTS] = "Lighting", [OVM_V_FOG] = "Environment", [OVM_V_SHARP] = "Sharpness", [OVM_V_TEX] = "Textures (restart)", [OVM_V_ANISO] = "Anisotropy (restart)", [OVM_V_FP16] = "FP16 shaders (restart)", [OVM_V_ALL] = "All visuals", [OVM_V_RESET] = "Visual overrides", [OVM_RESUME] = "Resume", [OVM_TAB] = ""};
+static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT] = "Export", [OVM_IMPORT] = "Import", [OVM_AUDIO] = "Select", [OVM_UPDATE] = "Install", [OVM_DLC] = "Install", [OVM_LSFG] = "Off", [OVM_LSFG_DLL] = "Select", [OVM_MODS] = "Manage", [OVM_V_ALL] = "Customize", [OVM_V_RESET] = "Reset"};   // the rows that are a button: its word
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
 static const char *const OVM_DRIVERS[2] = {"System", "Turnip"};
 static const char *const OVM_PADS[2] = {"Nintendo", "Xbox"};   // a controller's face buttons (front_android.c pad_labels)
 static const char *const OVM_SCHEMES[3] = {"Auto", "Standard", "Classic"};
-static const char *const OVM_FSR_MODES[3] = {"Off", "Low", "High"};
+static const char *const OVM_FSR_MODES[3] = {"Off", "SGSR", "FSR 1.0"};
 static const char *const OVM_QUALITIES[3] = {"Low", "Medium", "High"};
 __attribute__((weak)) void dm_driver_label(char *out, int cap) { if (cap > 0) out[0] = 0; }
 __attribute__((weak)) void dm_menu_dlc_label(char *out, int cap) { snprintf(out, (size_t)cap, "Install"); }
 __attribute__((weak)) void dm_menu_lsfg_label(char *out, int cap) { snprintf(out, (size_t)cap, "Off"); }
 __attribute__((weak)) void dm_menu_lsfg_dll_label(char *out, int cap) { snprintf(out, (size_t)cap, "Select"); }
 __attribute__((weak)) void dm_menu_pad_label(char *out, int cap) { snprintf(out, (size_t)cap, "Nintendo"); }
+__attribute__((weak)) void dm_menu_visual_label(int item, char *out, int cap) { (void)item; snprintf(out, (size_t)cap, "Auto"); }
+__attribute__((weak)) void dm_menu_mods_label(char *out, int cap) { snprintf(out, (size_t)cap, "Manage"); }
 static void ov_menu_panel(const ov_canvas *cv, int st) {
+    const ov_ui_pal *ui = ov_ui_theme();
+    int sonic = ov_is_sonic();
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
-    float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f;
+    float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f, cut = rh * (sonic ? 0.32f : 0.42f);
     int tab = ov_menu_state_tab(st), sel = (st >> 4 & 15) - 1, op = st >> 9 & 127;
     int is = (int)fmaxf(1, roundf(rh * 0.44f / PF_CAP));
     for (; is > 1; is--) {   // the widest row: its label, a gap and its control
         float need = 0;
         for (int i = 0; i < OVM_RESUME; i++) {
-            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
-            need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.3f);
+            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("FSR 1.0", is) + 2 * sh : (i >= OVM_V_SHADOWS && i <= OVM_V_SHARP) ? cv_text_w("Auto:Bloom+", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
+            need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.55f);
         }
         if (need <= rw && cv_text_w("Graphics", is) < rw / OVM_TABS - sh) break;
     }
-    cv_rrect(cv, 0, 0, p[2], p[3], rh * 0.18f, C_BG);
+    ov_panel_backdrop(cv, 0, 0, p[2], p[3], cut);
     for (int row = 0; row < OVM_ROWS; row++) {
         int it = ov_menu_item(tab, row); ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x1 = r[0] + rw - rh * 0.15f;
         if (it < 0) continue;
-        if (row == sel) cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, C_HI);
-        if (it == OVM_TAB) {   // the tabs: a segmented bar, the open one filled
-            float th = rh * 0.72f, tw = rw / OVM_TABS;
-            cv_rrect(cv, r[0], cy - th / 2, r[0] + rw, cy + th / 2, th / 2, C_OFF);
-            cv_rrect(cv, r[0] + tab * tw, cy - th / 2, r[0] + (tab + 1) * tw, cy + th / 2, th / 2, C_ACCENT);
-            for (int k = 0; k < OVM_TABS; k++) cv_text(cv, r[0] + k * tw + (tw - cv_text_w(OVM_TAB_NAMES[k], is)) / 2, cy, OVM_TAB_NAMES[k], is, k == tab ? C_WHITE : C_DIM);
-            cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, C_LINE);
+        if (row == sel) {
+            float rcut = rh * (sonic ? 0.16f : 0.24f);
+            cv_grad_h(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rcut, ui->btn_sel, ui->btn_fade);
+            if (sonic) cv_ring(cv, r[0] + rh * 0.22f, cy, rh * 0.17f, fmaxf(2.0f, rh * 0.06f), ui->gold);
+            else cv_skew(cv, r[0] + rh * 0.08f, r[1] + rh * 0.16f, r[0] + rh * 0.22f, r[1] + rh * 0.84f, rh * 0.12f, ui->gold, ui->accent);
+        }
+        if (it == OVM_TAB) {   // angled Sonic / chamfered Shadow game tabs
+            float th = rh * 0.72f, tw = rw / OVM_TABS, sk = sonic ? rh * 0.22f : rh * 0.12f;
+            float ty0 = cy - th / 2, ty1 = cy + th / 2;
+            for (int k = 0; k < OVM_TABS; k++) {
+                float tx0 = r[0] + k * tw + 2.0f, tx1 = r[0] + (k + 1) * tw - 2.0f;
+                if (sonic) {
+                    cv_skew(cv, tx0 + sk * 0.5f, ty0, tx1 - sk * 0.5f, ty1, sk, k == tab ? ui->tab_on : ui->tab_off, k == tab ? ui->accent2 : ui->bg_bot);
+                    if (k == tab) cv_skew(cv, tx0 + sk * 0.6f, ty1 - 3.0f, tx1 - sk * 0.6f, ty1, sk * 0.25f, ui->gold, ui->gold);
+                } else {
+                    cv_chamfer(cv, tx0, ty0, tx1, ty1, rh * 0.20f, k == tab ? ui->tab_on : ui->tab_off, k == tab ? ui->accent2 : ui->bg_bot, 0);
+                    cv_chamfer_border(cv, tx0, ty0, tx1, ty1, rh * 0.20f, k == tab ? 1.6f : 1.0f, k == tab ? ui->gold : ui->bevel);
+                }
+                cv_text(cv, r[0] + k * tw + (tw - cv_text_w(OVM_TAB_NAMES[k], is)) / 2, cy, OVM_TAB_NAMES[k], is, k == tab ? ui->gold : ui->dim);
+            }
+            cv_rrect(cv, r[0], r[1] + rh - 1.5f, r[0] + rw, r[1] + rh, 0.5f, ui->border);
             continue;
         }
-        if (it == OVM_RESUME) { cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE); cv_text(cv, r[0] + (rw - cv_text_w("Resume", is)) / 2, cy, "Resume", is, C_ACCENT); continue; }
-        cv_text(cv, r[0] + rh * 0.15f, cy, OVM_LABELS[it], is, row == sel ? C_WHITE : C_DIM);
-        if (it == OVM_OPACITY) {   // the slider: its track, filled to the value, the knob and the percent
-            float t[3]; ov_menu_track(p, row, t); float f = (float)(op - OV_OPACITY_MIN) / (OV_OPACITY_MAX - OV_OPACITY_MIN), th = fmaxf(2, rh * 0.08f), kr = rh * 0.20f;
+        if (it == OVM_RESUME) {
+            cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, ui->bevel);
+            float bw = fminf(rw * 0.65f, cv_text_w("Resume", is) + rh * 1.2f);
+            float bx0 = r[0] + (rw - bw) / 2, by0 = cy - rh * 0.36f, bx1 = bx0 + bw, by1 = cy + rh * 0.36f, rcut = rh * 0.24f;
+            cv_chamfer(cv, bx0, by0, bx1, by1, rcut, row == sel ? ui->accent : ui->tab_on, ui->accent2, 0);
+            cv_chamfer_border(cv, bx0, by0, bx1, by1, rcut, 1.8f, ui->gold);
+            cv_text(cv, r[0] + (rw - cv_text_w("Resume", is)) / 2, cy, "Resume", is, ui->text);
+            continue;
+        }
+        cv_text(cv, r[0] + rh * 0.48f, cy, OVM_LABELS[it], is, row == sel ? ui->text : ui->dim);
+        if (it == OVM_OPACITY) {   // chamfered slider track + golden Sonic ring / Chaos diamond knob
+            float t[3]; ov_menu_track(p, row, t); float f = (float)(op - OV_OPACITY_MIN) / (OV_OPACITY_MAX - OV_OPACITY_MIN), th = fmaxf(2, rh * 0.10f), kr = rh * 0.21f;
             f = f < 0 ? 0 : f > 1 ? 1 : f;
-            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + t[2], t[1] + th / 2, th / 2, C_OFF);
-            cv_rrect(cv, t[0], t[1] - th / 2, t[0] + f * t[2], t[1] + th / 2, th / 2, C_ACCENT);
-            cv_disc(cv, t[0] + f * t[2], t[1], kr, C_WHITE);
-            char v[8]; snprintf(v, sizeof v, "%d%%", op); cv_text(cv, x1 - cv_text_w(v, is), cy, v, is, C_WHITE);
+            cv_chamfer(cv, t[0], t[1] - th / 2, t[0] + t[2], t[1] + th / 2, th * 0.4f, ui->sw_off, ui->bg_bot, 0);
+            cv_chamfer(cv, t[0], t[1] - th / 2, t[0] + f * t[2], t[1] + th / 2, th * 0.4f, ui->accent, ui->accent2, 0);
+            if (sonic) { cv_disc(cv, t[0] + f * t[2], t[1], kr, ui->gold); cv_disc(cv, t[0] + f * t[2], t[1], kr * 0.56f, ui->text); }
+            else { float kx = t[0] + f * t[2]; cv_chamfer(cv, kx - kr, t[1] - kr, kx + kr, t[1] + kr, kr * 0.55f, ui->gold, ui->accent, 0); }
+            char v[8]; snprintf(v, sizeof v, "%d%%", op); cv_text(cv, x1 - cv_text_w(v, is), cy, v, is, ui->gold);
         } else if (it == OVM_EXPORT && (st >> 20 & 15) != OVX_IDLE) {   // the export's outcome in place of its button: its name, or why there is none
             char nm[64], v[80]; int x = dm_save_note(nm, sizeof nm), vs = is;
             snprintf(v, sizeof v, "%s", x == OVX_BUSY ? "Exporting..." : x == OVX_DONE ? nm : x == OVX_NOSAVE ? "No save yet" : "Failed");
             while (vs > 1 && cv_text_w(v, vs) > rw - cv_text_w(OVM_LABELS[it], is) - gap - rh * 0.3f) vs--;
-            cv_text(cv, x1 - cv_text_w(v, vs), cy, v, vs, x == OVX_FAILED ? C_ACCENT : C_WHITE);
+            cv_text(cv, x1 - cv_text_w(v, vs), cy, v, vs, x == OVX_FAILED ? ui->accent : x == OVX_DONE ? ui->gold : ui->text);
         } else if (it == OVM_SCALE) {
             int sc = (st >> 20) & 3;
             const char *val = OVM_SCALES[sc];
@@ -676,6 +874,14 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             char v[32]; dm_menu_lsfg_dll_label(v, (int)sizeof v);
             float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it == OVM_MODS) {
+            char v[32]; dm_menu_mods_label(v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
+        } else if (it >= OVM_V_SHADOWS && it <= OVM_V_SHARP) {
+            char v[32]; dm_menu_visual_label(it, v, (int)sizeof v);
+            float bw = cv_text_w(v, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, v, 0, 0, is);
         } else if (OVM_BUTTONS[it]) {   // a button
             float bw = cv_text_w(OVM_BUTTONS[it], is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f}; cv_button_s(cv, b, OVM_BUTTONS[it], 0, 0, is);
         } else if (it == OVM_PAD) {   // face buttons: Nintendo | Xbox | PlayStation
@@ -688,9 +894,12 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             cv_button_s(cv, b, value, strcmp(value, "Off") != 0, 0, is);
         } else {   // a switch
             int on = st >> (it == OVM_OVERLAY ? 0 : it == OVM_RUMBLE ? 1 : it == OVM_DIAGNOSTICS ? OVM_DIAGNOSTICS_BIT : 3) & 1; float sx0 = x1 - sw;
-            cv_rrect(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? C_ACCENT : C_OFF);
-            cv_disc(cv, on ? x1 - sh / 2 : sx0 + sh / 2, cy, sh / 2 - fmaxf(2, sh * 0.1f), on ? C_WHITE : C_KNOB_OFF);
-            const char *word = on ? "ON" : "OFF"; cv_text(cv, sx0 - gap - cv_text_w(word, is), cy, word, is, on ? C_WHITE : C_DIM);
+            float sc = sh * (sonic ? 0.35f : 0.42f), padk = fmaxf(2, sh * 0.12f), kr = sh / 2 - padk, kx = on ? x1 - sh / 2 : sx0 + sh / 2;
+            cv_chamfer(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sc, on ? ui->sw_on : ui->sw_off, on ? ui->accent2 : ui->bg_bot, 0);
+            cv_chamfer_border(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sc, 1.1f, on ? ui->gold : ui->bevel);
+            if (sonic) cv_disc(cv, kx, cy, kr, on ? ui->text : C_KNOB_OFF);
+            else cv_chamfer(cv, kx - kr, cy - kr, kx + kr, cy + kr, kr * 0.4f, on ? ui->gold : C_KNOB_OFF, on ? ui->text : ui->dim, 0);
+            const char *word = on ? "ON" : "OFF"; cv_text(cv, sx0 - gap - cv_text_w(word, is), cy, word, is, on ? ui->gold : ui->dim);
         }
     }
 }
@@ -707,46 +916,66 @@ static const char *ov_ctl_name(const ov_ctl *c) {
          : !strcmp(c->label, "-") ? "Minus" : !strcmp(c->label, "+") ? "Plus" : c->label;
 }
 static void ov_edit_panel(const ov_canvas *cv, int st, float W, float H) {
+    const ov_ui_pal *ui = ov_ui_theme();
     float tb[4], pr[4]; ov_ed_rects_for(W, H, (float)cv->w, (float)cv->h, tb, pr);
     int held = (st >> 4 & 15) - 1, sel = (st >> 8 & 255) - 1;
     static const char *const words[OVE_ALL] = {"-", "+", "Reset", "Cancel", "Save", "Snap to grid: Off", "Hide", "Discard", "Keep editing"};
-    cv_rrect(cv, tb[0], tb[1], tb[0] + tb[2], tb[1] + tb[3], tb[3] * 0.14f, C_BG);
+    ov_panel_backdrop(cv, tb[0], tb[1], tb[0] + tb[2], tb[1] + tb[3], tb[3] * 0.16f);
     char hint[96]; int hid = (st & OVE_SEL_HIDDEN) != 0, can_hide = sel >= 0 && sel < OV_N && OV_CTLS[sel].kind != OV_MENU;
     if (sel >= 0 && sel < OV_N && hid) snprintf(hint, sizeof hint, "%s: hidden, Show", ov_ctl_name(&OV_CTLS[sel]));
     else if (sel >= 0 && sel < OV_N) snprintf(hint, sizeof hint, "%s: drag, pinch, - +", ov_ctl_name(&OV_CTLS[sel]));   // (short: 2x-scale letters on a phone)
     else snprintf(hint, sizeof hint, "Drag to move, pinch to resize");
     int hs = (int)fmaxf(1, roundf(tb[3] * 0.11f / PF_CAP)); while (hs > 1 && cv_text_w(hint, hs) > tb[2] * 0.94f) hs--;
-    cv_text(cv, tb[0] + (tb[2] - cv_text_w(hint, hs)) / 2, tb[1] + tb[3] * 0.14f, hint, hs, sel >= 0 ? C_WHITE : C_DIM);
+    cv_text(cv, tb[0] + (tb[2] - cv_text_w(hint, hs)) / 2, tb[1] + tb[3] * 0.14f, hint, hs, sel >= 0 ? ui->gold : ui->dim);
     for (int i = 0; i < OVE_N; i++) { float b[4]; ov_ed_button(i, tb, b); int grid = i == OVE_GRID && (st & OVE_GRID_ON);
-        if (i == OVE_HIDE && !can_hide) { cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], b[3] * 0.3f, C_OFF); int ws = (int)fmaxf(1, roundf(b[3] * 0.45f / 7));
-            while (ws > 1 && cv_text_w(words[i], ws) > b[2] * 0.9f) ws--; cv_text(cv, b[0] + (b[2] - cv_text_w(words[i], ws)) / 2, b[1] + b[3] / 2, words[i], ws, C_DIM); continue; }   // nothing to hide
+        if (i == OVE_HIDE && !can_hide) { cv_rrect(cv, b[0], b[1], b[0] + b[2], b[1] + b[3], b[3] * 0.3f, ui->sw_off); int ws = (int)fmaxf(1, roundf(b[3] * 0.45f / 7));
+            while (ws > 1 && cv_text_w(words[i], ws) > b[2] * 0.9f) ws--; cv_text(cv, b[0] + (b[2] - cv_text_w(words[i], ws)) / 2, b[1] + b[3] / 2, words[i], ws, ui->dim); continue; }   // nothing to hide
         cv_button(cv, b, i == OVE_HIDE && hid ? "Show" : grid ? "Snap to grid: On" : words[i], i == OVE_SAVE || grid || (i == OVE_HIDE && hid), i == held); }
     if (!(st & 1)) return;
-    cv_rrect(cv, pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3], pr[3] * 0.10f, C_BG);
+    ov_panel_backdrop(cv, pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3], pr[3] * 0.14f);
     const char *q = "Discard your changes?"; int qs = (int)fmaxf(1, roundf(pr[3] * 0.13f / PF_CAP)); while (qs > 1 && cv_text_w(q, qs) > pr[2] * 0.9f) qs--;
-    cv_text(cv, pr[0] + (pr[2] - cv_text_w(q, qs)) / 2, pr[1] + pr[3] * 0.27f, q, qs, C_WHITE);
+    cv_text(cv, pr[0] + (pr[2] - cv_text_w(q, qs)) / 2, pr[1] + pr[3] * 0.27f, q, qs, ui->text);
     for (int i = OVE_DISCARD; i <= OVE_KEEP; i++) { float b[4]; ov_ed_button(i, pr, b); cv_button(cv, b, words[i], i == OVE_DISCARD, i == held); }
 }
 // The save picker (overlay_layout.h OVS_*): the menu panel's rows, as front_android.c fills them (dm_save_rows); letters as the menu's (notes a little smaller),
 // each kind of row at one size: the largest at which all its rows' two texts fit
 static void ov_save_panel(const ov_canvas *cv, int st) {
     ov_srow rows[OVM_ROWS]; if (!dm_save_rows(rows)) return;
+    const ov_ui_pal *ui = ov_ui_theme();
+    int sonic = ov_is_sonic();
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
-    float rh = r[3], rw = r[2], gap = rh * 0.35f, room = rw - rh * 0.3f; int sel = (st >> 4 & 15) - 1, is0 = (int)fmaxf(1, roundf(rh * 0.42f / PF_CAP)), size[OVS_BACK + 1];
+    float rh = r[3], rw = r[2], gap = rh * 0.35f, room = rw - rh * 0.6f, cut = rh * (sonic ? 0.32f : 0.42f);
+    int sel = (st >> 4 & 15) - 1, is0 = (int)fmaxf(1, roundf(rh * 0.42f / PF_CAP)), size[OVS_BACK + 1];
     for (int k = 0; k <= OVS_BACK; k++) size[k] = k == OVS_NOTE ? (int)fmaxf(1, roundf(is0 * 0.8f)) : is0;
     for (int row = 0; row < OVM_ROWS; row++) { const ov_srow *q = &rows[row]; int *s = &size[q->style];
         while (*s > 1 && cv_text_w(q->left, *s) + (q->right[0] ? gap + cv_text_w(q->right, *s) : 0) > room) --*s; }
-    cv_rrect(cv, 0, 0, p[2], p[3], rh * 0.18f, C_BG);
+    ov_panel_backdrop(cv, 0, 0, p[2], p[3], cut);
     for (int row = 0; row < OVM_ROWS; row++) {
-        const ov_srow *q = &rows[row]; ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x0 = r[0] + rh * 0.15f, x1 = r[0] + rw - rh * 0.15f;
+        const ov_srow *q = &rows[row]; ov_menu_rowrect(p, row, r); float cy = r[1] + rh / 2, x0 = r[0] + rh * 0.48f, x1 = r[0] + rw - rh * 0.15f;
         if (q->style == OVS_EMPTY) continue;
         int is = size[q->style];
-        if (row == sel) cv_rrect(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rh * 0.14f, C_HI);
-        if (q->style == OVS_BACK) { cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, C_LINE); cv_text(cv, r[0] + (rw - cv_text_w(q->left, is)) / 2, cy, q->left, is, C_ACCENT); continue; }
+        if (row == sel && q->style != OVS_BUTTON && q->style != OVS_BACK) {
+            float rcut = rh * (sonic ? 0.16f : 0.24f);
+            cv_grad_h(cv, r[0], r[1] + rh * 0.08f, r[0] + rw, r[1] + rh * 0.92f, rcut, ui->btn_sel, ui->btn_fade);
+            if (sonic) cv_ring(cv, r[0] + rh * 0.22f, cy, rh * 0.17f, fmaxf(2.0f, rh * 0.06f), ui->gold);
+            else cv_skew(cv, r[0] + rh * 0.08f, r[1] + rh * 0.16f, r[0] + rh * 0.22f, r[1] + rh * 0.84f, rh * 0.12f, ui->gold, ui->accent);
+        }
+        if (q->style == OVS_BACK) {
+            cv_rrect(cv, r[0], r[1], r[0] + rw, r[1] + 1, 0.5f, ui->bevel);
+            float bw = fminf(rw * 0.65f, cv_text_w(q->left, is) + rh * 1.2f);
+            float bx0 = r[0] + (rw - bw) / 2, by0 = cy - rh * 0.36f, bx1 = bx0 + bw, by1 = cy + rh * 0.36f, bcut = rh * 0.24f;
+            cv_chamfer(cv, bx0, by0, bx1, by1, bcut, row == sel ? ui->accent : ui->tab_on, ui->accent2, 0);
+            cv_chamfer_border(cv, bx0, by0, bx1, by1, bcut, 1.8f, ui->gold);
+            cv_text(cv, r[0] + (rw - cv_text_w(q->left, is)) / 2, cy, q->left, is, ui->text);
+            continue;
+        }
         if (q->style == OVS_BUTTON) { float bw = fminf(rw, cv_text_w(q->left, is) + 4 * gap), b[4] = {r[0] + (rw - bw) / 2, cy - rh * 0.34f, bw, rh * 0.68f}; cv_button(cv, b, q->left, 1, row == sel); continue; }
-        cv_text(cv, x0, cy, q->left, is, q->style == OVS_TITLE || row == sel ? C_WHITE : C_DIM);
-        if (q->right[0]) cv_text(cv, x1 - cv_text_w(q->right, is), cy, q->right, is, C_DIM);
-        if (q->style == OVS_TITLE) cv_rrect(cv, r[0], r[1] + rh - 1, r[0] + rw, r[1] + rh, 0.5f, C_LINE);
+        cv_text(cv, q->style == OVS_TITLE ? r[0] + rh * 0.22f : x0, cy, q->left, is, q->style == OVS_TITLE ? ui->gold : row == sel ? ui->text : ui->dim);
+        if (q->right[0]) {
+            int active_hi = !strcmp(q->right, "Enabled") || !strcmp(q->right, "Selected") || strchr(q->right, '*') != NULL;
+            cv_text(cv, x1 - cv_text_w(q->right, is), cy, q->right, is, active_hi ? ui->gold : q->style == OVS_TITLE ? ui->border : ui->dim);
+        }
+        if (q->style == OVS_TITLE) cv_rrect(cv, r[0], r[1] + rh - 1.5f, r[0] + rw, r[1] + rh, 0.5f, ui->border);
     }
 }
 static void ov_panel(int st) {   // the pause menu, the text entry or the layout editor, for menu state st (dm_menu_state), into the panel's rows of the upload buffer
@@ -812,7 +1041,7 @@ static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
     for (int i = 0; i < SP_N; i++) {   // the sprites (the knobs are drawn only as sprites, where the finger has them)
         float x = g_ov.sp[i][0], y = g_ov.sp[i][1], r = g_ov.sp[i][2], b[4] = {x, y, r, g_ov.sp[i][3]}; if (!r) continue;
         if (i == SP_DISC) cv_disc(&strip, x, y, r, C_WHITE);
-        else if (i == SP_BLACK || i == SP_WHITE || i == SP_ACCENT) { static const uint8_t k[4] = {0, 0, 0, 255}; cv_rrect(&strip, x - r, y - r, x + r, y + r, 0, i == SP_BLACK ? k : i == SP_WHITE ? C_WHITE : C_ACCENT); }
+        else if (i == SP_BLACK || i == SP_WHITE || i == SP_ACCENT) { static const uint8_t k[4] = {0, 0, 0, 255}; cv_rrect(&strip, x - r, y - r, x + r, y + r, 0, i == SP_BLACK ? k : i == SP_WHITE ? C_WHITE : ov_ui_theme()->accent); }
         else if (OV_CTLS[i].kind == OV_MENU) ov_menu_icon(&strip, &OV_CTLS[i], b);
         else if (OV_CTLS[i].kind == OV_BUTTON) cv_box(&strip, &OV_CTLS[i], b, fminf(b[2], b[3]) * 0.07f, C_WHITE);   // inset as the disc's 0.93
         else ov_circle(px, w, h + sh, x, y, r, 2.5f);
@@ -868,11 +1097,15 @@ static void ov_fps(VkCommandBuffer cb, int64_t now) {   // one value a row: FPS,
     if (soc > -100 && soc < 1000) { hot[nr] = soc >= 80; snprintf(rows[nr++], 16, "SOC %dC", soc); }
     if (bat > -100 && bat < 1000) { hot[nr] = bat >= 45; snprintf(rows[nr++], 16, "BAT %dC", bat); }
     float k = (float)g_sext.width / g_ov.w, cw = ov_fps_cell() * k, ch = (float)g_ov.gh * k, m = (float)g_sext.height * 0.02f, pad = ch * 0.2f, lh = ch * 1.1f;
-    float bx = g_ov.sp[SP_BLACK][0], by = g_ov.sp[SP_BLACK][1], gy = (float)(g_ov.h + g_ov.sh + g_ov.ph); size_t wmax = 0;
+    float bx = g_ov.sp[SP_BLACK][0], by = g_ov.sp[SP_BLACK][1], ax = g_ov.sp[SP_ACCENT][0], ay = g_ov.sp[SP_ACCENT][1], gy = (float)(g_ov.h + g_ov.sh + g_ov.ph); size_t wmax = 0;
     for (int r = 0; r < nr; r++) if (strlen(rows[r]) > wmax) wmax = strlen(rows[r]);
-    ov_rect(cb, m, m, m + ch * 0.5f + wmax * cw, m + 2 * pad + ch + (nr - 1) * lh, bx - 2, by - 2, bx + 2, by + 2, 0.45f);
+    float bar_w = fmaxf(3.0f, ch * 0.14f), box_y1 = m + 2 * pad + ch + (nr - 1) * lh;
+    float box_x1 = m + bar_w + ch * 0.45f + wmax * cw, line_h = fmaxf(2.0f, ch * 0.08f);
+    ov_rect(cb, m, m, box_x1, box_y1, bx - 2, by - 2, bx + 2, by + 2, 0.58f);
+    ov_rect(cb, m, m, m + bar_w, box_y1, ax - 2, ay - 2, ax + 2, ay + 2, 0.95f);
+    ov_rect(cb, m, m, box_x1, m + line_h, ax - 2, ay - 2, ax + 2, ay + 2, 0.85f);
     for (int r = 0; r < nr; r++) {
-        float x = m + ch * 0.25f, y = m + pad + r * lh;
+        float x = m + bar_w + ch * 0.22f, y = m + pad + r * lh;
         for (int i = 0; rows[r][i]; i++, x += cw) {
             const char *c = strchr(OV_FPS_CHARS, rows[r][i]); if (!c || rows[r][i] == ' ') continue;
             float u = (float)(c - OV_FPS_CHARS + (hot[r] ? (int)strlen(OV_FPS_CHARS) : 0)) * ov_fps_cell(); ov_rect(cb, x, y, x + cw, y + ch, u, gy, u + ov_fps_cell(), gy + g_ov.gh, 1);
@@ -1251,10 +1484,14 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
         out_ext = direct_rot ? g_next : g_sext;
         if (!V.has_dynrender && !(cfb = cas_fb(idx, out_view, out_ext))) use_cas = 0;
     }
+    float sharp = cas_sharp();
+    int two_pass_fsr = use_cas && sharp >= 0.65f && !present_is_warm() &&
+                       ((int64_t)dw * 100 > (int64_t)cw * 110 || (int64_t)dh * 100 > (int64_t)ch * 110) &&
+                       cas_mid_ensure((uint32_t)dw, (uint32_t)dh);
     vk_barrier_present(cb, use_cas);   // after everything submitted before on this queue
     if (use_cas && !im->full) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, VK_IMAGE_VIEW_TYPE_2D, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(V.dev, &vi, NULL, &im->full) != VK_SUCCESS) { im->full = VK_NULL_HANDLE; use_cas = 0; }
+        if (vkCreateImageView(V.dev, &vi, NULL, &im->full) != VK_SUCCESS) { im->full = VK_NULL_HANDLE; use_cas = 0; two_pass_fsr = 0; }
     }
     VkImageLayout lay;
     if (use_cas) {
@@ -1263,18 +1500,51 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
             barrier_stage(cb, im->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             im->layout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        barrier_stage(cb, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         VkDescriptorImageInfo ii = {g_cas.samp, im->full, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_cas.set[k], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii};
         vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
+        float iw = (float)im->w, ih = (float)im->h;
+        float u0 = cx / iw, u1 = (cx + cw) / iw;
+        float v0 = vk_window_bottom_up() ? (cy + ch) / ih : cy / ih;
+        float v1 = vk_window_bottom_up() ? cy / ih : (cy + ch) / ih;
+        float rot_flag = direct_rot ? (g_pre == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1.0f : -1.0f) : 0.0f;
+        if (two_pass_fsr) {
+            // Pass 1 (Pure 12-tap EASU): src -> mid_img at exact display content size (dw x dh).
+            barrier_stage(cb, g_cas.mid_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (V.has_dynrender) {
+                VkRenderingAttachmentInfo mca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, g_cas.mid_view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {{0}}};
+                VkRenderingInfo mri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, g_cas.mid_ext}, 1, 0, 1, &mca, NULL, NULL};
+                vkCmdBeginRendering(cb, &mri);
+            } else {
+                VkRenderPassBeginInfo mrbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, cas_rp(0), g_cas.mid_fb, {{0, 0}, g_cas.mid_ext}, 0, NULL};
+                vkCmdBeginRenderPass(cb, &mrbi, VK_SUBPASS_CONTENTS_INLINE);
+            }
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.pipe[2]);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[k], 0, NULL);
+            VkViewport mvp = {0, 0, (float)g_cas.mid_ext.width, (float)g_cas.mid_ext.height, 0, 1};
+            VkRect2D msc = {{0, 0}, g_cas.mid_ext};
+            vkCmdSetViewport(cb, 0, 1, &mvp); vkCmdSetScissor(cb, 0, 1, &msc);
+            float mpc[20] = {
+                -1.0f, -1.0f, 1.0f, 1.0f,
+                u0, v0, u1 - u0, v1 - v0,
+                iw, ih, 1.0f / iw, 1.0f / ih,
+                (cx + 0.5f) / iw, (cy + 0.5f) / ih, (cx + cw - 0.5f) / iw, (cy + ch - 0.5f) / ih,
+                cas_sharp_effective(sharp), 2.0f, 0.0f, 0.0f
+            };
+            vkCmdPushConstants(cb, g_cas.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof mpc, mpc);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            if (V.has_dynrender) vkCmdEndRendering(cb); else vkCmdEndRenderPass(cb);
+            barrier_stage(cb, g_cas.mid_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        }
+        barrier_stage(cb, out_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         int borders = (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height);
         VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, out_view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED,
                                         borders ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, {.color = {{0, 0, 0, 1}}}};
         VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, out_ext}, 1, 0, 1, &ca, NULL, NULL};
-        float sharp = cas_sharp();
-        int fsr_idx = sharp <= 0.0f ? 0 : (sharp >= 0.65f && !present_is_warm() && cas_want_easu(cw, ch, dw, dh)) ? 2 : 1;
-        float fsr_mode = (float)fsr_idx;
-        float rot_flag = direct_rot ? (g_pre == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1.0f : -1.0f) : 0.0f;
+        int fsr_idx = two_pass_fsr ? 1 : (sharp <= 0.0f ? 0 : (sharp < 0.65f ? 3 : 1));
         if (V.has_dynrender) {
             vkCmdBeginRendering(cb, &ri);
         } else {
@@ -1283,21 +1553,19 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
             vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.pipe[fsr_idx]);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[k], 0, NULL);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cas.layout, 0, 1, &g_cas.set[two_pass_fsr ? 8 : k], 0, NULL);
         VkViewport cvp = {0, 0, (float)out_ext.width, (float)out_ext.height, 0, 1};
         VkRect2D csc = {{0, 0}, out_ext};
         vkCmdSetViewport(cb, 0, 1, &cvp); vkCmdSetScissor(cb, 0, 1, &csc);
-        float iw = (float)im->w, ih = (float)im->h;
-        float u0 = cx / iw, u1 = (cx + cw) / iw;
-        float v0 = vk_window_bottom_up() ? (cy + ch) / ih : cy / ih;
-        float v1 = vk_window_bottom_up() ? cy / ih : (cy + ch) / ih;
+        float mw = (float)g_cas.mid_ext.width, mh = (float)g_cas.mid_ext.height;
         float pc[20] = {
             (float)dx / g_sext.width * 2.0f - 1.0f, (float)dy / g_sext.height * 2.0f - 1.0f,
             (float)(dx + dw) / g_sext.width * 2.0f - 1.0f, (float)(dy + dh) / g_sext.height * 2.0f - 1.0f,
-            u0, v0, u1 - u0, v1 - v0,
-            iw, ih, 1.0f / iw, 1.0f / ih,
-            (cx + 0.5f) / iw, (cy + 0.5f) / ih, (cx + cw - 0.5f) / iw, (cy + ch - 0.5f) / ih,
-            sharp, fsr_mode, rot_flag, 0.0f
+            two_pass_fsr ? 0.0f : u0, two_pass_fsr ? 0.0f : v0, two_pass_fsr ? 1.0f : (u1 - u0), two_pass_fsr ? 1.0f : (v1 - v0),
+            two_pass_fsr ? mw : iw, two_pass_fsr ? mh : ih, two_pass_fsr ? (1.0f / mw) : (1.0f / iw), two_pass_fsr ? (1.0f / mh) : (1.0f / ih),
+            two_pass_fsr ? (0.5f / mw) : ((cx + 0.5f) / iw), two_pass_fsr ? (0.5f / mh) : ((cy + 0.5f) / ih),
+            two_pass_fsr ? (1.0f - 0.5f / mw) : ((cx + cw - 0.5f) / iw), two_pass_fsr ? (1.0f - 0.5f / mh) : ((cy + ch - 0.5f) / ih),
+            (cas_sharp_effective(sharp) != sharp) ? cas_sharp_effective(sharp) : (two_pass_fsr ? 0.78f : sharp), (float)fsr_idx, rot_flag, 0.0f
         };
         vkCmdPushConstants(cb, g_cas.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
         vkCmdDraw(cb, 6, 1, 0, 0);
